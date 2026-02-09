@@ -535,7 +535,7 @@ int main(int argc, char *argv[])
     Info<< "\n=== Test 8: Minimization Gradient via evaluate() ===" << endl;
     {
         const vectorField mask = lbfgsOptimizer::buildDirectionMask(mesh);
-        sphericityObjective objective(mesh);
+        compositeObjective objective(mesh);
         wolfeLineSearch lineSearch(mesh, objective, mask);
 
         TestStats stats;
@@ -593,7 +593,7 @@ int main(int argc, char *argv[])
     Info<< "\n=== Test 9: Line Search Valid Step ===" << endl;
     {
         const vectorField mask = lbfgsOptimizer::buildDirectionMask(mesh);
-        sphericityObjective objective(mesh);
+        compositeObjective objective(mesh);
         wolfeLineSearch lineSearch(mesh, objective, mask);
 
         TestStats stats;

@@ -23,7 +23,7 @@ namespace Foam
 wolfeLineSearch::wolfeLineSearch
 (
     const polyMesh& mesh,
-    const sphericityObjective& objective,
+    const compositeObjective& objective,
     const vectorField& directionMask,
     scalar c1,
     scalar c2,

@@ -1,6 +1,8 @@
 geometry/faceGeometry.C
 geometry/cellGeometry.C
 objective/sphericityObjective.C
+objective/volumeDeviationObjective.C
+objective/compositeObjective.C
 optimizer/wolfeLineSearch.C
 optimizer/lbfgsOptimizer.C
 constraints/constraintManager.C

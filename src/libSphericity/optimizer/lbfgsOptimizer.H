@@ -32,7 +32,7 @@ Description
 #define lbfgsOptimizer_H
 
 #include "polyMesh.H"
-#include "sphericityObjective.H"
+#include "compositeObjective.H"
 #include "wolfeLineSearch.H"
 
 namespace Foam
@@ -44,10 +44,10 @@ class constraintManager;
 class lbfgsOptimizer
 {
     const polyMesh& mesh_;
-    sphericityObjective objective_;
+    const constraintManager* constraints_;
+    compositeObjective objective_;
     vectorField directionMask_;
     wolfeLineSearch lineSearch_;
-    const constraintManager* constraints_;
 
     // L-BFGS circular buffer
     List<vectorField> sHistory_;   // s_k = x_{k+1} - x_k
@@ -93,6 +93,14 @@ public:
     // Returns vectorField of size nPoints with (1,1,0) for z-empty, etc.
     // All components 1 for 3D meshes (no masking)
     static vectorField buildDirectionMask(const polyMesh& mesh);
+
+    // Build layer point mask from constraint manager
+    // Returns boolList(nPoints, false) if no constraints or no layers
+    static boolList buildLayerMask
+    (
+        const polyMesh& mesh,
+        const constraintManager* constraints
+    );
 };
 
 }

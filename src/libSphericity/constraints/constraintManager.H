@@ -13,7 +13,7 @@ License
 Description
     Constraint manager for the sphericity mesh optimizer.
 
-    Classifies each mesh point into one of five constraint types and provides
+    Classifies each mesh point into one of six constraint types and provides
     methods to project gradients/directions and snap points back to constraint
     surfaces after optimization steps.
 
@@ -23,6 +23,7 @@ Description
       FEATURE_EDGE   - slide along feature edge direction only
       FEATURE_POINT  - frozen (>2 feature edges meet)
       FIXED          - user-specified frozen (per-patch config)
+      LAYER_CELL     - interior point near layer cells, wall-normal frozen
 
     Feature edges are boundary edges where the angle between adjacent
     face normals exceeds a threshold (featureAngle from dictionary).
@@ -53,7 +54,8 @@ public:
         BOUNDARY_SLIDE = 1,
         FEATURE_EDGE = 2,
         FEATURE_POINT = 3,
-        FIXED = 4
+        FIXED = 4,
+        LAYER_CELL = 5
     };
 
 
@@ -68,6 +70,7 @@ private:
         labelList pointType_;
         vectorField surfaceNormal_;   // unit outward normal (BOUNDARY_SLIDE)
         vectorField edgeDirection_;   // unit edge tangent (FEATURE_EDGE)
+        vectorField layerNormal_;    // unit wall-normal (LAYER_CELL)
         pointField originalPoints_;   // snapshot at construction
 
         // Surface search per slide-patch
@@ -82,6 +85,9 @@ private:
 
         // Classify all points based on dictionary and mesh topology
         void classifyPoints(const dictionary& dict);
+
+        // Detect layer cells and classify INTERIOR points as LAYER_CELL
+        void detectLayerCells(const dictionary& dict);
 
         // Build triSurface + triSurfaceSearch for each slide patch
         void buildSurfaceSearches();
@@ -130,10 +136,18 @@ public:
                 return edgeDirection_[ptI];
             }
 
+            const vector& layerNormal(const label ptI) const
+            {
+                return layerNormal_[ptI];
+            }
+
             const pointField& originalPoints() const
             {
                 return originalPoints_;
             }
+
+        // Bool mask: true for LAYER_CELL points (for compositeObjective)
+        boolList layerPointMask() const;
 
         // Count points of given type
         label countType(constraintType t) const;

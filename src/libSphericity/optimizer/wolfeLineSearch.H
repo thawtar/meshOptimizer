@@ -26,7 +26,7 @@ Description
 #define wolfeLineSearch_H
 
 #include "polyMesh.H"
-#include "sphericityObjective.H"
+#include "compositeObjective.H"
 
 namespace Foam
 {
@@ -34,7 +34,7 @@ namespace Foam
 class wolfeLineSearch
 {
     const polyMesh& mesh_;
-    const sphericityObjective& objective_;
+    const compositeObjective& objective_;
     const vectorField& directionMask_;
 
     scalar c1_;
@@ -46,7 +46,7 @@ public:
     wolfeLineSearch
     (
         const polyMesh& mesh,
-        const sphericityObjective& objective,
+        const compositeObjective& objective,
         const vectorField& directionMask,
         scalar c1 = 1e-4,
         scalar c2 = 0.9,

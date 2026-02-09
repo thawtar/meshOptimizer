@@ -13,6 +13,7 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "constraintManager.H"
+#include "cellGeometry.H"
 #include "emptyPolyPatch.H"
 #include "labelledTri.H"
 #include "pointIndexHit.H"
@@ -41,10 +42,12 @@ constraintManager::constraintManager
     pointType_(mesh.nPoints(), INTERIOR),
     surfaceNormal_(mesh.nPoints(), vector(Zero)),
     edgeDirection_(mesh.nPoints(), vector(Zero)),
+    layerNormal_(mesh.nPoints(), vector(Zero)),
     originalPoints_(mesh.points()),
     pointSearchIndex_(mesh.nPoints(), -1)
 {
     classifyPoints(dict);
+    detectLayerCells(dict);
     buildSurfaceSearches();
 }
 
@@ -281,6 +284,172 @@ void constraintManager::classifyPoints(const dictionary& dict)
 }
 
 
+void constraintManager::detectLayerCells(const dictionary& dict)
+{
+    if (!dict.getOrDefault<bool>("detectLayers", false)) return;
+
+    const scalar arThreshold =
+        dict.getOrDefault<scalar>("layerAspectRatioThreshold", 4.0);
+
+    const polyBoundaryMesh& bm = mesh_.boundaryMesh();
+    const cellList& cells = mesh_.cells();
+    const faceList& faces = mesh_.faces();
+    const pointField& points = mesh_.points();
+    const label nInternalFaces = mesh_.nInternalFaces();
+    const labelList& own = mesh_.faceOwner();
+
+    // ------------------------------------------------------------------
+    // Step 1: Identify wall faces (non-empty patches with slide points)
+    // ------------------------------------------------------------------
+
+    boolList isWallFace(mesh_.nFaces(), false);
+
+    forAll(bm, patchI)
+    {
+        if (isA<emptyPolyPatch>(bm[patchI])) continue;
+
+        const polyPatch& pp = bm[patchI];
+        const labelList& meshPts = pp.meshPoints();
+        bool isWall = false;
+
+        forAll(meshPts, i)
+        {
+            const label t = pointType_[meshPts[i]];
+            if
+            (
+                t == BOUNDARY_SLIDE
+             || t == FEATURE_EDGE
+             || t == FEATURE_POINT
+            )
+            {
+                isWall = true;
+                break;
+            }
+        }
+
+        if (isWall)
+        {
+            for (label fI = pp.start(); fI < pp.start() + pp.size(); ++fI)
+            {
+                isWallFace[fI] = true;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Step 2: Mark cells adjacent to wall faces with high aspect ratio
+    //   AR = A_wall^(3/2) / V  (tangential/normal dimension ratio)
+    // ------------------------------------------------------------------
+
+    labelList cellLayerLevel(mesh_.nCells(), -1);
+    vectorField cellWallNormal(mesh_.nCells(), vector(Zero));
+
+    for (label fI = nInternalFaces; fI < mesh_.nFaces(); ++fI)
+    {
+        if (!isWallFace[fI]) continue;
+
+        const label cellI = own[fI];
+
+        // Already marked from an earlier wall face (take first)
+        if (cellLayerLevel[cellI] >= 0) continue;
+
+        const scalar faceArea = mag(faces[fI].areaNormal(points));
+        const scalar V =
+            cellGeometry::cellVolume(points, cells[cellI], faces);
+
+        if (faceArea <= SMALL || V <= SMALL) continue;
+
+        const scalar ar = Foam::pow(faceArea, 1.5) / V;
+
+        if (ar > arThreshold)
+        {
+            cellLayerLevel[cellI] = 0;
+            vector n = faces[fI].areaNormal(points);
+            n /= mag(n) + SMALL;
+            cellWallNormal[cellI] = n;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Step 3: Propagate through stacked cells via internal faces
+    // ------------------------------------------------------------------
+
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+
+        for (label cellI = 0; cellI < mesh_.nCells(); ++cellI)
+        {
+            if (cellLayerLevel[cellI] >= 0) continue;
+
+            const cell& c = cells[cellI];
+            for (const label fI : c)
+            {
+                if (fI >= nInternalFaces) continue;
+
+                const label nbrI =
+                    (own[fI] == cellI)
+                  ? mesh_.faceNeighbour()[fI]
+                  : own[fI];
+
+                if (cellLayerLevel[nbrI] < 0) continue;
+
+                const scalar faceArea = mag(faces[fI].areaNormal(points));
+                const scalar V =
+                    cellGeometry::cellVolume(points, cells[cellI], faces);
+
+                if (faceArea <= SMALL || V <= SMALL) continue;
+
+                const scalar ar = Foam::pow(faceArea, 1.5) / V;
+
+                if (ar > arThreshold)
+                {
+                    cellLayerLevel[cellI] = cellLayerLevel[nbrI] + 1;
+                    cellWallNormal[cellI] = cellWallNormal[nbrI];
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Step 4: Classify INTERIOR points adjacent to layer cells
+    // ------------------------------------------------------------------
+
+    const labelListList& pointCells = mesh_.pointCells();
+
+    for (label ptI = 0; ptI < mesh_.nPoints(); ++ptI)
+    {
+        if (pointType_[ptI] != INTERIOR) continue;
+
+        const labelList& pc = pointCells[ptI];
+        vector normalSum(Zero);
+        label nLayerCells = 0;
+
+        for (const label cellI : pc)
+        {
+            if (cellLayerLevel[cellI] >= 0)
+            {
+                normalSum += cellWallNormal[cellI];
+                nLayerCells++;
+            }
+        }
+
+        if (nLayerCells > 0)
+        {
+            const scalar magN = mag(normalSum);
+            if (magN > SMALL)
+            {
+                pointType_[ptI] = LAYER_CELL;
+                layerNormal_[ptI] = normalSum / magN;
+            }
+        }
+    }
+}
+
+
 void constraintManager::buildSurfaceSearches()
 {
     const polyBoundaryMesh& bm = mesh_.boundaryMesh();
@@ -385,6 +554,13 @@ void constraintManager::projectVector(vector& v, const label ptI) const
         case FIXED:
             v = vector(Zero);
             break;
+
+        case LAYER_CELL:
+        {
+            const vector& n = layerNormal_[ptI];
+            v -= (v & n) * n;
+            break;
+        }
     }
 }
 
@@ -464,8 +640,32 @@ void constraintManager::projectPoints(pointField& points) const
             case FIXED:
                 points[ptI] = originalPoints_[ptI];
                 break;
+
+            case LAYER_CELL:
+            {
+                const vector& n = layerNormal_[ptI];
+                const vector delta =
+                    points[ptI] - originalPoints_[ptI];
+                points[ptI] =
+                    originalPoints_[ptI] + delta - (delta & n) * n;
+                break;
+            }
         }
     }
+}
+
+
+boolList constraintManager::layerPointMask() const
+{
+    boolList mask(mesh_.nPoints(), false);
+    forAll(pointType_, ptI)
+    {
+        if (pointType_[ptI] == LAYER_CELL)
+        {
+            mask[ptI] = true;
+        }
+    }
+    return mask;
 }
 
 
@@ -490,7 +690,8 @@ void constraintManager::report() const
         << "  Boundary slide: " << countType(BOUNDARY_SLIDE) << nl
         << "  Feature edge:   " << countType(FEATURE_EDGE) << nl
         << "  Feature point:  " << countType(FEATURE_POINT) << nl
-        << "  Fixed:          " << countType(FIXED) << endl;
+        << "  Fixed:          " << countType(FIXED) << nl
+        << "  Layer cell:     " << countType(LAYER_CELL) << endl;
 }
 
 }

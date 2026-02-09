@@ -31,10 +31,10 @@ lbfgsOptimizer::lbfgsOptimizer
 )
 :
     mesh_(mesh),
-    objective_(mesh),
+    constraints_(constraints),
+    objective_(mesh, buildLayerMask(mesh, constraints)),
     directionMask_(buildDirectionMask(mesh)),
     lineSearch_(mesh, objective_, directionMask_),
-    constraints_(constraints),
     sHistory_(memoryDepth),
     yHistory_(memoryDepth),
     rho_(memoryDepth, 0),
@@ -330,6 +330,20 @@ vectorField lbfgsOptimizer::buildDirectionMask(const polyMesh& mesh)
     }
 
     return mask;
+}
+
+
+boolList lbfgsOptimizer::buildLayerMask
+(
+    const polyMesh& mesh,
+    const constraintManager* constraints
+)
+{
+    if (constraints)
+    {
+        return constraints->layerPointMask();
+    }
+    return boolList(mesh.nPoints(), false);
 }
 
 }
