@@ -348,11 +348,78 @@ Implemented and verified:
 - Iterations: **50** (hard limit, not gradient convergence)
 - Z-coordinates: frozen at original values (2D mesh)
 
-### Phase 3: Constraints
-- `constraintManager`: point classification
-- `boundarySlideConstraint`: tangent-plane + `triSurfaceSearch` projection
-- `featureEdgeConstraint` and `featurePointConstraint`
-- Test on 3D case with curved boundaries
+### Phase 3: Constraints -- COMPLETE
+
+Implemented and verified:
+
+- **`constraintManager.H/C`**: Point classification and constraint enforcement
+  - `constraintType` enum: `INTERIOR` (0), `BOUNDARY_SLIDE` (1), `FEATURE_EDGE` (2), `FEATURE_POINT` (3), `FIXED` (4)
+  - Constructor takes `(const polyMesh&, const dictionary&)`, calls `classifyPoints()` then `buildSurfaceSearches()`
+  - `classifyPoints(dict)` -- 5-step classification:
+    1. Determine per-patch mode from dictionary: `empty` patches skipped, user `"fixed"` patches set to FIXED, rest default to BOUNDARY_SLIDE
+    2. Mark each point from its patches (most restrictive wins: FIXED > BOUNDARY_SLIDE > INTERIOR)
+    3. Feature edge detection: for each BOUNDARY_SLIDE point, iterate all pairs of adjacent non-empty boundary faces sharing an edge through that point; if face normals satisfy `(n1 & n2) < cos(featureAngle)`, count as feature edge
+    4. Upgrade based on feature edge count: 1-2 edges → FEATURE_EDGE, >2 edges → FEATURE_POINT
+    5. Compute area-weighted average surface normals for remaining BOUNDARY_SLIDE points
+  - `buildSurfaceSearches()` -- per-patch `triSurface` + `triSurfaceSearch`:
+    - Finds patches with BOUNDARY_SLIDE points
+    - Triangulates each patch using fan triangulation of `localFaces`/`localPoints`
+    - Creates `PtrList<triSurface>` and `PtrList<triSurfaceSearch>` (octree nearest-point)
+    - Maps each BOUNDARY_SLIDE mesh point to its patch's search index via `pointSearchIndex_`
+  - `projectVector(v, ptI)` -- per-point vector projection (private, used by gradient/direction projection):
+    - INTERIOR: no-op
+    - BOUNDARY_SLIDE: `v -= (v & n) * n` (remove normal component)
+    - FEATURE_EDGE: `v = (v & e) * e` (project onto edge tangent)
+    - FEATURE_POINT/FIXED: `v = Zero`
+  - `projectGradient(g)` / `projectDirection(d)` -- apply `projectVector` to entire vectorField
+  - `projectPoints(points)` -- snap points back to constraint surfaces after step:
+    - BOUNDARY_SLIDE: `triSurfaceSearch::findNearest` with fallback to tangent-plane projection `delta - (delta & n) * n`
+    - FEATURE_EDGE: project displacement onto edge direction `(delta & e) * e`
+    - FEATURE_POINT/FIXED: reset to `originalPoints_`
+  - `type(ptI)`, `surfaceNormal(ptI)`, `edgeDirection(ptI)`, `originalPoints()` -- accessors
+  - `countType(t)` / `report()` -- classification statistics
+
+- **`lbfgsOptimizer.H/C`**: Modified with constraint integration (3 injection points)
+  - Added `const constraintManager* constraints_` member (optional, nullptr = unconstrained)
+  - Constructor extended with `const constraintManager* constraints = nullptr` parameter
+  - Injection point 1 (after `evaluate()`): `constraints_->projectGradient(g)` -- ensures gradient lies in feasible space before convergence check and L-BFGS direction computation
+  - Injection point 2 (after `twoLoopRecursion()` + `applyMask()`): `constraints_->projectDirection(d)` -- ensures search direction respects constraints (also applied in steepest descent fallback)
+  - Injection point 3 (after position update): `constraints_->projectPoints(x)` snaps points back, then `constraints_->projectGradient(gNew)` ensures new gradient is projected for consistent L-BFGS history
+  - `s` vector uses actual displacement after snap-back: `s[k] = x[k] - xOld[k]` (not `alpha * d[k]`, which doesn't account for snap-back)
+
+- **`sphericityOptimizeMesh.C`**: Updated to read constraints from dictionary
+  - Reads optional `system/sphericityOptimizeDict` via `IOobject::MUST_READ_IF_MODIFIED` + `typeHeaderOk<IOdictionary>`
+  - Creates `autoPtr<constraintManager>` if dict has `"constraints"` sub-dictionary
+  - Calls `constraints->report()` to print classification summary
+  - Passes `constraints.get()` (raw pointer, nullptr if no constraints) to `lbfgsOptimizer`
+
+- **Build system**: Updated `Make/options` for all 3 components
+  - Added `-I$(LIB_SRC)/surfMesh/lnInclude` to `EXE_INC` (for `triSurface.H`, `triSurfaceSearch.H`)
+  - Added `-lsurfMesh` to `EXE_LIBS` (for `triSurface`, `triSurfaceSearch` symbols)
+  - Added `constraints/constraintManager.C` to `libSphericity/Make/files`
+
+- **`testSphericity.C`**: Extended with 4 new tests (Tests 12-15)
+  - Test 12: Point classification -- verifies counts match expected values for cavity mesh (18 interior, 24 boundary-slide, 8 feature-edge, 0 feature-point, 0 fixed)
+  - Test 13: Gradient projection -- tests INTERIOR gradient unchanged, BOUNDARY_SLIDE gradient has no normal component, FEATURE_EDGE gradient is along edge direction, FEATURE_POINT/FIXED gradient is zero; also tests idempotency (projecting twice == projecting once)
+  - Test 14: Point snap-back -- perturbs BOUNDARY_SLIDE points by 0.001 along surface normal, calls `projectPoints`, verifies they return near original; verifies FEATURE_POINT/FIXED exactly at original
+  - Test 15: Constrained optimization end-to-end -- runs optimizer with constraints, checks sphericity improved, no negative volumes, frozen points stayed fixed, feature edge points respected constraints, z-direction frozen
+
+**Test results on cavity mesh (50 points, 16 cells):**
+
+| Test | Description | Result |
+|------|-------------|--------|
+| 1-6 | Phase 1 FD gradient verification | All pass (unchanged) |
+| 7-11 | Phase 2 optimizer/reporter tests | All pass (unchanged) |
+| 12 | Point classification counts | Pass: 18 interior, 24 slide, 8 feature-edge, 0 feature-point, 0 fixed |
+| 13 | Gradient projection correctness | Pass: all constraint types project correctly, idempotent |
+| 14 | Point snap-back after perturbation | Pass: slide points return near original, frozen points exact |
+| 15 | Constrained optimization e2e | Pass: sphericity improves, constraints respected |
+
+**Constrained optimization results on cavity mesh:**
+- Mean sphericity: **0.652 -> 0.707** (+8.4%, vs 0.735 unconstrained)
+- No negative volumes throughout optimization
+- 2D corner classification: 1 feature edge in z-direction → FEATURE_EDGE → z-mask zeros edge component → effectively frozen (correct behavior)
+- Feature angle threshold: `cos(30 * pi/180)` -- `degToRad()` not available as scalar function in v2406, use `angle * constant::mathematical::pi / 180.0`
 
 ### Phase 4: Layer Handling
 - `layerCellConstraint`: heuristic detection (aspect ratio + wall adjacency)
@@ -402,6 +469,16 @@ Implemented and verified:
 11. **`face::areaNormal()` is safe for direction detection** (e.g., finding the empty-patch normal direction) but NOT for gradient computation. The restriction in note 2 applies only to gradient/derivative calculations.
 
 12. **Test case cleanup.** After running `sphericityOptimizeMesh`, the test case contains optimized mesh data. Before re-running tests: `rm -rf 0 1 && cp -r constant/polyMesh_intentionally_bad constant/polyMesh`.
+
+13. **`degToRad()` is not a scalar function in v2406.** It only exists for Field operations. Use `angle * constant::mathematical::pi / 180.0` with `#include "mathematicalConstants.H"`.
+
+14. **`-lsurfMesh` required for `triSurface`/`triSurfaceSearch`.** Add `-I$(LIB_SRC)/surfMesh/lnInclude` and `-lsurfMesh` to `Make/options` for any component using surface search.
+
+15. **L-BFGS `s` vector must use actual displacement after snap-back**, not `alpha * d`. Save `xOld` before update, compute `s = x - xOld` after `projectPoints`. This ensures the Hessian approximation reflects the true step taken.
+
+16. **Feature edge detection for 2D mesh corners.** A 2D cavity corner has only 1 feature edge (in the z-direction). Classified as FEATURE_EDGE with `edgeDirection = (0,0,1)`. The z-direction mask then zeros this component, making the gradient zero -- effectively frozen. This is correct behavior.
+
+17. **Constraint projection order matters.** In the optimizer loop: (1) project gradient after evaluate, (2) project direction after L-BFGS two-loop, (3) project points after step, (4) project new gradient for consistent history. Skipping any step causes constraint violation or L-BFGS instability.
 
 ---
 
