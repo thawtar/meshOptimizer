@@ -75,34 +75,36 @@ dF_obj/dP = dSph/dP * (1 - V_dev) - Sph * dV_dev/dP     [Eq. 17]
 meshOptimizer/
   src/
     sphericityOptimizeMesh/        # Main application (executable)
-      sphericityOptimizeMesh.C
+      sphericityOptimizeMesh.C     # [Phase 1 - stub]
+      Make/files, Make/options
+    testSphericity/                # FD gradient verification test app
+      testSphericity.C             # [Phase 1 - DONE]
       Make/files, Make/options
     libSphericity/                 # Core library
       Make/files, Make/options
       objective/
-        meshObjectiveFunction.H/C  # Abstract base
-        sphericityObjective/       # Eq. 1-3
-        volumeDeviationObjective/  # Eq. 14-15
-        compositeObjective/        # Eq. 16-17
+        sphericityObjective.H/C    # [Phase 1 - DONE] Eq. 1-3
+        volumeDeviationObjective/  # [Phase 4] Eq. 14-15
+        compositeObjective/        # [Phase 4] Eq. 16-17
       geometry/
-        faceGeometry.H/C           # Eq. 5-8 (face area, face centre, derivatives)
-        cellGeometry.H/C           # Eq. 4, 9-10 (cell surface, volume, derivatives)
+        faceGeometry.H/C           # [Phase 1 - DONE] Eq. 5-8, 10 + derivatives
+        cellGeometry.H/C           # [Phase 1 - DONE] Eq. 4, 9 + derivatives
       optimizer/
-        meshOptimizer.H/C          # Abstract base
-        lbfgsOptimizer/            # L-BFGS two-loop recursion (Eq. 12-13)
-        wolfeLineSearch/           # Wolfe conditions for step length
+        meshOptimizer.H/C          # [Phase 2] Abstract base
+        lbfgsOptimizer/            # [Phase 2] L-BFGS two-loop recursion (Eq. 12-13)
+        wolfeLineSearch/           # [Phase 2] Wolfe conditions for step length
       constraints/
-        pointConstraint.H/C        # Abstract base (RTS)
-        interiorPointConstraint/   # Unconstrained
-        boundarySlideConstraint/   # Tangent-plane + surface projection
-        featureEdgeConstraint/     # Edge-tangent only
-        featurePointConstraint/    # Frozen
-        layerCellConstraint/       # Wall-normal locked
-        constraintManager.H/C      # Point classification + dispatch
+        pointConstraint.H/C        # [Phase 3] Abstract base (RTS)
+        interiorPointConstraint/   # [Phase 3] Unconstrained
+        boundarySlideConstraint/   # [Phase 3] Tangent-plane + surface projection
+        featureEdgeConstraint/     # [Phase 3] Edge-tangent only
+        featurePointConstraint/    # [Phase 3] Frozen
+        layerCellConstraint/       # [Phase 4] Wall-normal locked
+        constraintManager.H/C      # [Phase 3] Point classification + dispatch
       meshMotion/
-        sphericityMotionSolver.H/C # OpenFOAM motionSolver integration
+        sphericityMotionSolver.H/C # [Phase 6] OpenFOAM motionSolver integration
       quality/
-        meshQualityReporter.H/C    # Non-ortho, skewness, determinant reporting
+        meshQualityReporter.H/C    # [Phase 2] Non-ortho, skewness, determinant reporting
   test_cases/
   Allwmake
   Allwclean
@@ -244,12 +246,51 @@ Write optimized mesh
 
 ## Implementation Phases
 
-### Phase 1: Core Geometry and Sphericity
-- `faceGeometry`: face centre (Eq. 7), face area (Eq. 5), derivatives (Eq. 6, 8)
-- `cellGeometry`: cell volume (Eq. 9-10), cell surface (Eq. 4), derivatives
-- `sphericityObjective`: sphericity value and gradient (Eq. 1-3)
-- Finite-difference gradient verification tests on known shapes (cube, tet, prism)
-- Test on 16-cell cavity case
+### Phase 1: Core Geometry and Sphericity -- COMPLETE
+
+Implemented and verified:
+
+- **`faceGeometry.H/C`**: Static functions for face-level geometry and derivatives
+  - `faceCentre()` -- weighted edge-centre face centre (Eq. 7)
+  - `dFaceCentre_dPoint()` -- returns 3x3 tensor dCf/dP via quotient rule (Eq. 8)
+  - `faceArea()` -- triangulated face area from face centre (Eq. 5)
+  - `dFaceArea_dCf()` -- partial derivative of face area w.r.t. Cf
+  - `dFaceArea_dPoint()` -- total derivative with chain rule through Cf (Eq. 6)
+  - `pyramidVolume()` -- pyramid volume for one face (Eq. 10)
+  - `dPyramidVolume_dPoint()` -- total derivative with chain rule through Cf and Cc
+
+- **`cellGeometry.H/C`**: Static functions for cell-level geometry and derivatives
+  - `cellCentre()` -- average of weighted face centres
+  - `dCellCentre_dPoint()` -- tensor derivative, sum of face centre derivatives
+  - `cellSurface()` -- sum of face areas (Eq. 4)
+  - `dCellSurface_dPoint()` -- sum of face area derivatives (Eq. 6 per face)
+  - `cellVolume()` -- sum of pyramid volumes (Eq. 9)
+  - `dCellVolume_dPoint()` -- sum of pyramid volume derivatives
+
+- **`sphericityObjective.H/C`**: Sphericity computation and gradient
+  - `cellSphericity()` -- per-cell value (Eq. 1), supports scratch pointField
+  - `meanSphericity()` -- average over all cells, supports scratch pointField
+  - `dSphericity_dPoint()` -- per-cell gradient (Eq. 3), supports scratch pointField
+  - `gradient()` -- per-point gradient averaged over surrounding cells (Eq. 2)
+
+- **`testSphericity.C`**: Finite-difference verification (6 test suites)
+  - All 6 tests pass with 0 failures on the 16-cell cavity mesh
+
+- **Build system**: `Allwmake`, `Allwclean`, `Make/files`, `Make/options`
+
+**Test results on cavity mesh (50 points, 16 cells):**
+
+| Test | Passed | Failed | Skipped (near-zero) |
+|------|--------|--------|---------------------|
+| Face centre gradient (Eq. 8) | 1584 | 0 | 1008 |
+| Face area gradient (Eq. 5-6) | 288 | 0 | 0 |
+| Cell volume gradient (Eq. 9-10) | 128 | 0 | 0 |
+| Cell surface gradient (Eq. 4) | 128 | 0 | 0 |
+| Per-cell sphericity gradient (Eq. 3) | 128 | 0 | 0 |
+| Aggregated gradient consistency | 50 | 0 | 0 |
+
+Mean sphericity on intentionally-bad mesh: **0.652** (range 0.470 -- 0.850).
+The 1008 skipped face centre entries are z-direction derivatives on this 2D mesh (empty patches) -- correctly near-zero.
 
 ### Phase 2: L-BFGS Optimizer
 - `lbfgsOptimizer`: two-loop recursion, history management
@@ -301,14 +342,31 @@ Write optimized mesh
 
 7. **Paper uses maximization.** Convert to minimization of `-Sph` for cleaner L-BFGS implementation (standard form).
 
+8. **Eq. 2 gradient vs. mean sphericity gradient.** `G_P = (1/M) * sum(dSph_n/dP)` is the paper's optimization gradient, NOT `d(meanSph)/dP`. The relationship is: `d(meanSph)/dP = G_P * M / nCells`. FD tests must account for this.
+
+9. **FD tests need absolute tolerance** (~1e-8) for near-zero values. Relative tolerance alone causes false failures when both analytical and numerical values are in the floating-point noise floor.
+
+---
+
+## Build Notes
+
+- **OpenFOAM version**: v2406 (ESI/OpenCFD)
+- **Source env**: `. /usr/lib/openfoam/openfoam2406/etc/bashrc`
+- **Library install**: `$(FOAM_USER_LIBBIN)` -- NOT `$(FOAM_USER_LIBDIR)` (which is empty)
+- **User app bin**: `$(FOAM_USER_APPBIN)`
+- **Include paths**: Applications must use `-I../libSphericity/lnInclude` (not `-I../libSphericity`)
+- **Header includes**: Use flat names via lnInclude symlinks (e.g. `#include "sphericityObjective.H"` not `#include "objective/sphericityObjective.H"`)
+- **`.gitignore`**: Must exclude `lnInclude/` and `Make/linux64*` (symlinks and build artifacts break Windows Git)
+
 ---
 
 ## Test Cases
 
-| Case | Location | Purpose |
-|------|----------|---------|
-| Cavity (bad mesh) | `test_cases/cavity/constant/polyMesh_intentionally_bad/` | Development and gradient verification (16 cells, 50 points) |
-| Known shapes | Generated in tests | Analytical sphericity values for cube (~0.806), regular tet, prism |
+| Case | Location | Status | Purpose |
+|------|----------|--------|---------|
+| Cavity (bad mesh) | `test_cases/cavity/constant/polyMesh_intentionally_bad/` | Active | FD gradient verification (16 cells, 50 points, 2D empty-patch mesh) |
+| Cavity (before) | `test_cases/cavity_berfore/` | Reference | Unmodified cavity mesh for comparison |
+| Known shapes | Generated in tests | Planned | Analytical sphericity values for cube (~0.806), regular tet, prism |
 
 ---
 

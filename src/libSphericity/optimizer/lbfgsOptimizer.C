@@ -1,0 +1,301 @@
+/*---------------------------------------------------------------------------*\
+  =========                 |
+  \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox
+   \\    /   O peration     |
+    \\  /    A nd           |
+     \\/     M anipulation  |
+-------------------------------------------------------------------------------
+    Copyright (C) 2025 Splash Innovations
+-------------------------------------------------------------------------------
+License
+    This file is part of meshOptimizer.
+
+\*---------------------------------------------------------------------------*/
+
+#include "lbfgsOptimizer.H"
+#include "emptyPolyPatch.H"
+
+namespace Foam
+{
+
+// * * * * * * * * * * * * * * * Constructors  * * * * * * * * * * * * * * * //
+
+lbfgsOptimizer::lbfgsOptimizer
+(
+    const polyMesh& mesh,
+    label maxIterations,
+    scalar gradientTolerance,
+    label memoryDepth
+)
+:
+    mesh_(mesh),
+    objective_(mesh),
+    directionMask_(buildDirectionMask(mesh)),
+    lineSearch_(mesh, objective_, directionMask_),
+    sHistory_(memoryDepth),
+    yHistory_(memoryDepth),
+    rho_(memoryDepth, 0),
+    memoryDepth_(memoryDepth),
+    historyCount_(0),
+    historyStart_(0),
+    maxIterations_(maxIterations),
+    gradientTolerance_(gradientTolerance),
+    iterationCount_(0)
+{}
+
+
+// * * * * * * * * * * * * Private Member Functions  * * * * * * * * * * * * //
+
+void lbfgsOptimizer::applyMask(vectorField& v) const
+{
+    forAll(v, i)
+    {
+        v[i] = cmptMultiply(v[i], directionMask_[i]);
+    }
+}
+
+
+void lbfgsOptimizer::pushHistory
+(
+    const vectorField& s,
+    const vectorField& y
+)
+{
+    // Check curvature condition: y^T s > 0
+    const scalar yTs = wolfeLineSearch::vDot(y, s);
+    if (yTs <= SMALL)
+    {
+        // Skip update: Hessian approximation would be invalid
+        return;
+    }
+
+    const label idx = (historyStart_ + historyCount_) % memoryDepth_;
+
+    if (historyCount_ < memoryDepth_)
+    {
+        historyCount_++;
+    }
+    else
+    {
+        // Buffer full: overwrite oldest and advance start
+        historyStart_ = (historyStart_ + 1) % memoryDepth_;
+    }
+
+    sHistory_[idx] = s;
+    yHistory_[idx] = y;
+    rho_[idx] = 1.0 / yTs;
+}
+
+
+vectorField lbfgsOptimizer::twoLoopRecursion(const vectorField& g) const
+{
+    // Nocedal Algorithm 7.4: L-BFGS two-loop recursion
+    // Returns search direction d = -H * g
+
+    if (historyCount_ == 0)
+    {
+        // No history: steepest descent
+        return -g;
+    }
+
+    vectorField q(g);
+    scalarField alpha(historyCount_);
+
+    // First loop: newest to oldest
+    for (label j = historyCount_ - 1; j >= 0; --j)
+    {
+        const label idx = (historyStart_ + j) % memoryDepth_;
+        alpha[j] = rho_[idx] * wolfeLineSearch::vDot(sHistory_[idx], q);
+
+        forAll(q, k)
+        {
+            q[k] -= alpha[j] * yHistory_[idx][k];
+        }
+    }
+
+    // Initial Hessian scaling: gamma = (s^T y) / (y^T y) for newest pair
+    const label newestIdx =
+        (historyStart_ + historyCount_ - 1) % memoryDepth_;
+    const scalar yTy =
+        wolfeLineSearch::vDot(yHistory_[newestIdx], yHistory_[newestIdx]);
+    const scalar sTy =
+        wolfeLineSearch::vDot(sHistory_[newestIdx], yHistory_[newestIdx]);
+    const scalar gamma = sTy / max(yTy, SMALL);
+
+    // r = gamma * q (scaled identity initial Hessian)
+    vectorField r(q.size());
+    forAll(r, k)
+    {
+        r[k] = gamma * q[k];
+    }
+
+    // Second loop: oldest to newest
+    for (label j = 0; j < historyCount_; ++j)
+    {
+        const label idx = (historyStart_ + j) % memoryDepth_;
+        const scalar beta =
+            rho_[idx] * wolfeLineSearch::vDot(yHistory_[idx], r);
+
+        forAll(r, k)
+        {
+            r[k] += (alpha[j] - beta) * sHistory_[idx][k];
+        }
+    }
+
+    // Negate: d = -H*g
+    forAll(r, k)
+    {
+        r[k] = -r[k];
+    }
+
+    return r;
+}
+
+
+// * * * * * * * * * * * * * * Member Functions  * * * * * * * * * * * * * * //
+
+pointField lbfgsOptimizer::optimize()
+{
+    iterationCount_ = 0;
+    historyCount_ = 0;
+    historyStart_ = 0;
+
+    const label nPoints = mesh_.nPoints();
+    pointField x(mesh_.points());
+
+    // Evaluate initial objective and gradient
+    scalar f;
+    vectorField g(nPoints, vector(Zero));
+    lineSearch_.evaluate(x, f, g);
+
+    Info<< "L-BFGS: initial f = " << f
+        << " (mean sphericity = " << -f << ")" << endl;
+
+    for (label iter = 0; iter < maxIterations_; ++iter)
+    {
+        // Check convergence: gradient norm
+        const scalar gNorm = Foam::sqrt(wolfeLineSearch::vDot(g, g));
+
+        if (gNorm < gradientTolerance_)
+        {
+            Info<< "L-BFGS: converged at iteration " << iter
+                << ", gradient norm = " << gNorm << endl;
+            break;
+        }
+
+        // Compute search direction
+        vectorField d = twoLoopRecursion(g);
+        applyMask(d);
+
+        // Verify descent direction
+        const scalar dg = wolfeLineSearch::vDot(g, d);
+        if (dg >= 0)
+        {
+            // L-BFGS direction not descent: reset to steepest descent
+            Info<< "L-BFGS: resetting to steepest descent at iter "
+                << iter << endl;
+            d = -g;
+            applyMask(d);
+            historyCount_ = 0;
+            historyStart_ = 0;
+        }
+
+        // Line search
+        scalar fNew;
+        vectorField gNew(nPoints, vector(Zero));
+        const scalar alpha = lineSearch_.search(x, d, f, g, fNew, gNew);
+
+        if (alpha <= 0)
+        {
+            Info<< "L-BFGS: line search failed at iteration "
+                << iter << endl;
+            break;
+        }
+
+        // Compute s = x_{k+1} - x_k and y = g_{k+1} - g_k
+        vectorField s(nPoints);
+        vectorField y(nPoints);
+        forAll(s, k)
+        {
+            s[k] = alpha * d[k];
+            y[k] = gNew[k] - g[k];
+        }
+
+        // Update position
+        forAll(x, k)
+        {
+            x[k] += s[k];
+        }
+
+        // Push history (skips if y^T s <= 0)
+        pushHistory(s, y);
+
+        f = fNew;
+        g = gNew;
+        iterationCount_++;
+
+        if (iter % 10 == 0 || iter < 5)
+        {
+            const scalar gNormNew =
+                Foam::sqrt(wolfeLineSearch::vDot(g, g));
+            Info<< "  Iter " << iter << ": f = " << f
+                << "  mean_sph = " << -f
+                << "  |g| = " << gNormNew
+                << "  alpha = " << alpha << endl;
+        }
+    }
+
+    Info<< "L-BFGS: final f = " << f
+        << " (mean sphericity = " << -f << ")"
+        << ", iterations = " << iterationCount_ << endl;
+
+    return x;
+}
+
+
+label lbfgsOptimizer::iterationCount() const
+{
+    return iterationCount_;
+}
+
+
+vectorField lbfgsOptimizer::buildDirectionMask(const polyMesh& mesh)
+{
+    vectorField mask(mesh.nPoints(), vector(1, 1, 1));
+
+    const polyBoundaryMesh& bm = mesh.boundaryMesh();
+
+    forAll(bm, patchI)
+    {
+        if (isA<emptyPolyPatch>(bm[patchI]))
+        {
+            const polyPatch& pp = bm[patchI];
+
+            if (pp.size() > 0)
+            {
+                // Get face normal of first face on empty patch
+                const face& f = mesh.faces()[pp.start()];
+                vector n = f.areaNormal(mesh.points());
+                n /= mag(n) + SMALL;
+
+                // Zero the mask component aligned with empty direction
+                for (label comp = 0; comp < 3; ++comp)
+                {
+                    if (mag(n[comp]) > 0.5)
+                    {
+                        // This component is the empty direction
+                        forAll(mask, ptI)
+                        {
+                            mask[ptI][comp] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return mask;
+}
+
+}
+// ************************************************************************* //

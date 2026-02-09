@@ -15,12 +15,18 @@ Description
     Compares analytical gradients against central-difference approximations
     for face geometry, cell geometry, and full sphericity.
 
+    Phase 2 tests (7-10): L-BFGS optimizer, Wolfe line search, direction
+    mask, and mesh quality reporter verification.
+
 \*---------------------------------------------------------------------------*/
 
 #include "fvCFD.H"
 #include "faceGeometry.H"
 #include "cellGeometry.H"
 #include "sphericityObjective.H"
+#include "lbfgsOptimizer.H"
+#include "wolfeLineSearch.H"
+#include "meshQualityReporter.H"
 
 using namespace Foam;
 
@@ -465,6 +471,454 @@ int main(int argc, char *argv[])
             << stats.nFail << " failed, " << stats.nSkip
             << " skipped (near-zero)" << endl;
     }
+
+    // ===================================================================
+    // Phase 2 Tests: L-BFGS Optimizer, Line Search, Direction Mask
+    // ===================================================================
+
+    // --- Test 7: Direction mask for 2D mesh ---
+    // On the cavity mesh with empty patches in z-direction,
+    // mask should be (1, 1, 0) for all points
+    Info<< "\n=== Test 7: Direction Mask for 2D Mesh ===" << endl;
+    {
+        TestStats stats;
+
+        const vectorField mask = lbfgsOptimizer::buildDirectionMask(mesh);
+
+        if (mask.size() != nPoints)
+        {
+            Info<< "  FAIL: mask size " << mask.size()
+                << " != nPoints " << nPoints << endl;
+            stats.nFail++;
+        }
+        else
+        {
+            stats.nPass++;
+        }
+
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            const vector& m = mask[ptI];
+            if
+            (
+                mag(m.x() - 1.0) > SMALL
+             || mag(m.y() - 1.0) > SMALL
+             || mag(m.z()) > SMALL
+            )
+            {
+                Info<< "  FAIL mask[" << ptI << "] = " << m
+                    << " expected (1 1 0)" << endl;
+                stats.nFail++;
+            }
+            else
+            {
+                stats.nPass++;
+            }
+        }
+
+        Info<< "Direction mask: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
+
+    // --- Test 8: Minimization objective gradient (FD verification) ---
+    // Verify f = -meanSph and g = -(paperGrad * M/N) with direction mask
+    Info<< "\n=== Test 8: Minimization Gradient via evaluate() ===" << endl;
+    {
+        const vectorField mask = lbfgsOptimizer::buildDirectionMask(mesh);
+        sphericityObjective objective(mesh);
+        wolfeLineSearch lineSearch(mesh, objective, mask);
+
+        TestStats stats;
+
+        // Evaluate at current mesh points
+        scalar f0;
+        vectorField g0(nPoints, vector(Zero));
+        lineSearch.evaluate(origPoints, f0, g0);
+
+        // Verify f = -meanSphericity
+        const scalar expectedF = -objective.meanSphericity();
+        if (mag(f0 - expectedF) < 1e-10)
+        {
+            stats.nPass++;
+            Info<< "  f0 = " << f0 << " (correct)" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL f0 = " << f0
+                << " expected " << expectedF << endl;
+        }
+
+        // FD verify gradient g matches d(-meanSph)/dP with mask
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            vector gFD(Zero);
+            for (label comp = 0; comp < 3; ++comp)
+            {
+                pointField ptsPlus(origPoints);
+                pointField ptsMinus(origPoints);
+                ptsPlus[ptI][comp] += eps;
+                ptsMinus[ptI][comp] -= eps;
+
+                const scalar fPlus = -objective.meanSphericity(ptsPlus);
+                const scalar fMinus = -objective.meanSphericity(ptsMinus);
+
+                gFD[comp] = (fPlus - fMinus) / (2.0 * eps);
+            }
+
+            // Apply mask to FD gradient for fair comparison
+            gFD = cmptMultiply(gFD, mask[ptI]);
+
+            checkGradient("dNegMeanSph/dP", g0[ptI], gFD, ptI, stats);
+        }
+
+        Info<< "Minimization gradient: " << stats.nPass << " passed, "
+            << stats.nFail << " failed, " << stats.nSkip
+            << " skipped (near-zero)" << endl;
+    }
+
+
+    // --- Test 9: Line search produces valid descent step ---
+    // Use steepest descent direction, verify Armijo and positive volumes
+    Info<< "\n=== Test 9: Line Search Valid Step ===" << endl;
+    {
+        const vectorField mask = lbfgsOptimizer::buildDirectionMask(mesh);
+        sphericityObjective objective(mesh);
+        wolfeLineSearch lineSearch(mesh, objective, mask);
+
+        TestStats stats;
+
+        // Evaluate initial objective and gradient
+        scalar f0;
+        vectorField g0(nPoints, vector(Zero));
+        lineSearch.evaluate(origPoints, f0, g0);
+
+        // Steepest descent direction
+        vectorField d = -g0;
+
+        // Directional derivative g0 . d (should be negative for descent)
+        const scalar dg0 = wolfeLineSearch::vDot(g0, d);
+        if (dg0 < -SMALL)
+        {
+            stats.nPass++;
+            Info<< "  Directional derivative g0.d = " << dg0
+                << " (negative, good)" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: g0.d = " << dg0
+                << " (expected negative)" << endl;
+        }
+
+        // Run line search
+        scalar fAlpha;
+        vectorField gAlpha(nPoints, vector(Zero));
+        const scalar alpha = lineSearch.search
+        (
+            origPoints, d, f0, g0, fAlpha, gAlpha
+        );
+
+        // Check alpha > 0
+        if (alpha > 0)
+        {
+            stats.nPass++;
+            Info<< "  alpha = " << alpha << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: alpha = " << alpha
+                << " (expected > 0)" << endl;
+        }
+
+        // Check Armijo condition: f(alpha) <= f(0) + c1*alpha*(g0.d)
+        if (alpha > 0)
+        {
+            const scalar armijoRHS = f0 + 1e-4 * alpha * dg0;
+            if (fAlpha <= armijoRHS + SMALL)
+            {
+                stats.nPass++;
+                Info<< "  Armijo satisfied: f(alpha) = " << fAlpha
+                    << " <= " << armijoRHS << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL Armijo: f(alpha) = " << fAlpha
+                    << " > " << armijoRHS << endl;
+            }
+        }
+
+        // Check all volumes positive after step
+        if (alpha > 0)
+        {
+            pointField xNew(origPoints);
+            forAll(xNew, i)
+            {
+                xNew[i] += alpha * d[i];
+            }
+
+            if (lineSearch.allVolumesPositive(xNew))
+            {
+                stats.nPass++;
+                Info<< "  All volumes positive after step" << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: negative volumes after step" << endl;
+            }
+        }
+
+        // Check objective actually decreased
+        if (alpha > 0)
+        {
+            if (fAlpha < f0 - SMALL)
+            {
+                stats.nPass++;
+                Info<< "  Objective decreased: " << f0
+                    << " -> " << fAlpha << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: objective did not decrease: "
+                    << f0 << " -> " << fAlpha << endl;
+            }
+        }
+
+        Info<< "Line search: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
+
+    // --- Test 10: L-BFGS optimization end-to-end ---
+    // Run optimizer on cavity mesh, verify improvement and no negative volumes
+    Info<< "\n=== Test 10: L-BFGS Optimization End-to-End ===" << endl;
+    {
+        TestStats stats;
+
+        sphericityObjective objective(mesh);
+        const scalar initialMeanSph = objective.meanSphericity();
+        Info<< "  Initial mean sphericity: " << initialMeanSph << endl;
+
+        // Compute initial min sphericity
+        scalar initialMinSph = GREAT;
+        for (label cellI = 0; cellI < nCells; ++cellI)
+        {
+            initialMinSph = min
+            (
+                initialMinSph,
+                objective.cellSphericity(cellI)
+            );
+        }
+        Info<< "  Initial min sphericity: " << initialMinSph << endl;
+
+        // Run optimizer with modest settings for the small test mesh
+        lbfgsOptimizer optimizer(mesh, 50, 1e-6, 5);
+        pointField optimizedPoints = optimizer.optimize();
+
+        // Check mean sphericity improved
+        const scalar finalMeanSph = objective.meanSphericity(optimizedPoints);
+        Info<< "  Final mean sphericity: " << finalMeanSph << endl;
+
+        if (finalMeanSph > initialMeanSph + SMALL)
+        {
+            stats.nPass++;
+            Info<< "  Improvement: +"
+                << (finalMeanSph - initialMeanSph) << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: sphericity did not improve. Initial="
+                << initialMeanSph << " Final=" << finalMeanSph << endl;
+        }
+
+        // Check no negative volumes in result
+        bool allPositive = true;
+        for (label cellI = 0; cellI < nCells; ++cellI)
+        {
+            const scalar V = cellGeometry::cellVolume
+            (
+                optimizedPoints, cells[cellI], faces
+            );
+            if (V <= 0)
+            {
+                allPositive = false;
+                Info<< "  FAIL: cell " << cellI
+                    << " has volume " << V << endl;
+            }
+        }
+
+        if (allPositive)
+        {
+            stats.nPass++;
+            Info<< "  All cell volumes positive" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // Check optimizer did some iterations
+        if (optimizer.iterationCount() > 0)
+        {
+            stats.nPass++;
+            Info<< "  Iterations completed: "
+                << optimizer.iterationCount() << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: zero iterations completed" << endl;
+        }
+
+        // Check points in empty direction (z) did not move
+        bool zFrozen = true;
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if (mag(optimizedPoints[ptI].z() - origPoints[ptI].z()) > SMALL)
+            {
+                zFrozen = false;
+                Info<< "  FAIL: point " << ptI << " moved in z: "
+                    << origPoints[ptI].z() << " -> "
+                    << optimizedPoints[ptI].z() << endl;
+                break;
+            }
+        }
+
+        if (zFrozen)
+        {
+            stats.nPass++;
+            Info<< "  Z-direction frozen (2D mesh correct)" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // Check min sphericity also improved (or at least didn't worsen)
+        scalar finalMinSph = GREAT;
+        for (label cellI = 0; cellI < nCells; ++cellI)
+        {
+            finalMinSph = min
+            (
+                finalMinSph,
+                objective.cellSphericity(cellI, optimizedPoints)
+            );
+        }
+        Info<< "  Final min sphericity: " << finalMinSph << endl;
+
+        if (finalMinSph >= initialMinSph - SMALL)
+        {
+            stats.nPass++;
+            Info<< "  Min sphericity maintained or improved" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: min sphericity degraded: "
+                << initialMinSph << " -> " << finalMinSph << endl;
+        }
+
+        Info<< "L-BFGS optimization: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
+
+    // --- Test 11: Mesh quality reporter accuracy ---
+    Info<< "\n=== Test 11: Mesh Quality Reporter ===" << endl;
+    {
+        TestStats stats;
+
+        meshQualityReporter reporter(mesh);
+        sphericityObjective objective(mesh);
+
+        // Manually compute min/max sphericity
+        scalar manualMin = GREAT;
+        scalar manualMax = -GREAT;
+        for (label cellI = 0; cellI < nCells; ++cellI)
+        {
+            const scalar sph = objective.cellSphericity(cellI);
+            manualMin = min(manualMin, sph);
+            manualMax = max(manualMax, sph);
+        }
+
+        // Check min sphericity
+        const scalar reportedMin = reporter.minSphericity();
+        if (mag(reportedMin - manualMin) < 1e-10)
+        {
+            stats.nPass++;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL minSph: reported=" << reportedMin
+                << " expected=" << manualMin << endl;
+        }
+
+        // Check max sphericity
+        const scalar reportedMax = reporter.maxSphericity();
+        if (mag(reportedMax - manualMax) < 1e-10)
+        {
+            stats.nPass++;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL maxSph: reported=" << reportedMax
+                << " expected=" << manualMax << endl;
+        }
+
+        // Manually compute min volume
+        scalar manualMinVol = GREAT;
+        label manualNegCount = 0;
+        for (label cellI = 0; cellI < nCells; ++cellI)
+        {
+            const scalar V = cellGeometry::cellVolume
+            (
+                origPoints, cells[cellI], faces
+            );
+            manualMinVol = min(manualMinVol, V);
+            if (V <= 0)
+            {
+                manualNegCount++;
+            }
+        }
+
+        // Check min volume
+        const scalar reportedMinVol = reporter.minVolume();
+        if (mag(reportedMinVol - manualMinVol) < 1e-10)
+        {
+            stats.nPass++;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL minVol: reported=" << reportedMinVol
+                << " expected=" << manualMinVol << endl;
+        }
+
+        // Check negative volume count
+        const label reportedNeg = reporter.negativeVolumeCount();
+        if (reportedNeg == manualNegCount)
+        {
+            stats.nPass++;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL negVolCount: reported=" << reportedNeg
+                << " expected=" << manualNegCount << endl;
+        }
+
+        Info<< "Mesh quality reporter: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
 
     Info<< "\nEnd\n" << endl;
 

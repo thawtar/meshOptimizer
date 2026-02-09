@@ -12,12 +12,14 @@ License
 
 Description
     Sphericity-based mesh quality optimizer.
-    Phase 1 stub: reports mesh quality and sphericity values.
+    Repositions mesh vertices to maximize cell sphericity using L-BFGS
+    optimization with Wolfe line search and volume safeguard.
 
 \*---------------------------------------------------------------------------*/
 
 #include "fvCFD.H"
-#include "sphericityObjective.H"
+#include "lbfgsOptimizer.H"
+#include "meshQualityReporter.H"
 
 using namespace Foam;
 
@@ -29,18 +31,29 @@ int main(int argc, char *argv[])
     #include "createTime.H"
     #include "createMesh.H"
 
-    sphericityObjective objective(mesh);
+    meshQualityReporter reporter(mesh);
 
-    Info<< "\n=== Mesh Quality Report ===" << endl;
+    Info<< "\n=== Initial Mesh Quality ===" << endl;
     Info<< "Number of cells: " << mesh.nCells() << endl;
     Info<< "Number of points: " << mesh.nPoints() << endl;
-    Info<< "Mean sphericity: " << objective.meanSphericity() << endl;
+    reporter.reportSphericity();
+    reporter.reportVolumes();
 
-    for (label cellI = 0; cellI < mesh.nCells(); ++cellI)
-    {
-        Info<< "  Cell " << cellI
-            << "  Sph=" << objective.cellSphericity(cellI) << endl;
-    }
+    // Run L-BFGS optimizer
+    lbfgsOptimizer optimizer(mesh);
+    pointField optimizedPoints = optimizer.optimize();
+
+    // Move mesh to optimized positions
+    mesh.movePoints(optimizedPoints);
+
+    Info<< "\n=== Final Mesh Quality ===" << endl;
+    reporter.reportSphericity();
+    reporter.reportVolumes();
+
+    // Write optimized mesh to new time directory
+    ++runTime;
+    mesh.setInstance(runTime.timeName());
+    mesh.write();
 
     Info<< "\nEnd\n" << endl;
 
