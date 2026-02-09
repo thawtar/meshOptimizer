@@ -38,12 +38,16 @@ Description
 namespace Foam
 {
 
+// Forward declaration
+class constraintManager;
+
 class lbfgsOptimizer
 {
     const polyMesh& mesh_;
     sphericityObjective objective_;
     vectorField directionMask_;
     wolfeLineSearch lineSearch_;
+    const constraintManager* constraints_;
 
     // L-BFGS circular buffer
     List<vectorField> sHistory_;   // s_k = x_{k+1} - x_k
@@ -74,7 +78,8 @@ public:
         const polyMesh& mesh,
         label maxIterations = 100,
         scalar gradientTolerance = 1e-6,
-        label memoryDepth = 10
+        label memoryDepth = 10,
+        const constraintManager* constraints = nullptr
     );
 
     // Run optimization, return optimized point positions

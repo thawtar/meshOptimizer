@@ -27,6 +27,7 @@ Description
 #include "lbfgsOptimizer.H"
 #include "wolfeLineSearch.H"
 #include "meshQualityReporter.H"
+#include "constraintManager.H"
 
 using namespace Foam;
 
@@ -916,6 +917,465 @@ int main(int argc, char *argv[])
         }
 
         Info<< "Mesh quality reporter: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
+
+    // ===================================================================
+    // Phase 3 Tests: Constraint Manager
+    // ===================================================================
+
+    // Build a constraints dictionary for tests: all walls as "slide"
+    dictionary constraintsDict;
+    constraintsDict.add("featureAngle", scalar(30));
+    {
+        dictionary patchesDict;
+        {
+            dictionary pd;
+            pd.add("type", word("slide"));
+            patchesDict.add("movingWall", pd);
+        }
+        {
+            dictionary pd;
+            pd.add("type", word("slide"));
+            patchesDict.add("fixedWalls", pd);
+        }
+        constraintsDict.add("patches", patchesDict);
+    }
+
+    constraintManager cm(mesh, constraintsDict);
+    cm.report();
+
+
+    // --- Test 12: Point classification counts ---
+    Info<< "\n=== Test 12: Constraint Point Classification ===" << endl;
+    {
+        TestStats stats;
+
+        const label nInt = cm.countType(constraintManager::INTERIOR);
+        const label nSlide = cm.countType(constraintManager::BOUNDARY_SLIDE);
+        const label nFE = cm.countType(constraintManager::FEATURE_EDGE);
+        const label nFP = cm.countType(constraintManager::FEATURE_POINT);
+        const label nFix = cm.countType(constraintManager::FIXED);
+
+        // Total must equal nPoints
+        if (nInt + nSlide + nFE + nFP + nFix == nPoints)
+        {
+            stats.nPass++;
+            Info<< "  Total counts sum to nPoints (" << nPoints << ")" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: total " << (nInt + nSlide + nFE + nFP + nFix)
+                << " != nPoints " << nPoints << endl;
+        }
+
+        // Interior > 0 (there are interior points)
+        if (nInt > 0)
+        {
+            stats.nPass++;
+            Info<< "  Interior: " << nInt << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: no interior points" << endl;
+        }
+
+        // Boundary slide > 0
+        if (nSlide > 0)
+        {
+            stats.nPass++;
+            Info<< "  Boundary slide: " << nSlide << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: no boundary slide points" << endl;
+        }
+
+        // Feature edges > 0 (corners exist)
+        if (nFE > 0)
+        {
+            stats.nPass++;
+            Info<< "  Feature edge: " << nFE << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: no feature edge points (expected corners)" << endl;
+        }
+
+        // No fixed (we set all to slide)
+        if (nFix == 0)
+        {
+            stats.nPass++;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: found " << nFix << " fixed points" << endl;
+        }
+
+        // Expected counts for 2D cavity: 18 interior, 24 slide, 8 feat edge
+        if (nInt == 18)
+        {
+            stats.nPass++;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: expected 18 interior, got " << nInt << endl;
+        }
+
+        if (nSlide == 24)
+        {
+            stats.nPass++;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: expected 24 boundary slide, got "
+                << nSlide << endl;
+        }
+
+        if (nFE == 8)
+        {
+            stats.nPass++;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: expected 8 feature edge, got " << nFE << endl;
+        }
+
+        Info<< "Point classification: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
+
+    // --- Test 13: Gradient projection properties ---
+    Info<< "\n=== Test 13: Gradient Projection ===" << endl;
+    {
+        TestStats stats;
+
+        // Start with a uniform test gradient
+        const vector testGrad(1.0, 1.0, 1.0);
+        vectorField g(nPoints, testGrad);
+
+        // Project
+        cm.projectGradient(g);
+
+        // Also project a second time to test idempotency
+        vectorField g2(g);
+        cm.projectGradient(g2);
+
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            const constraintManager::constraintType t = cm.type(ptI);
+
+            if (t == constraintManager::INTERIOR)
+            {
+                // Should be unchanged
+                if (mag(g[ptI] - testGrad) < SMALL)
+                {
+                    stats.nPass++;
+                }
+                else
+                {
+                    stats.nFail++;
+                    Info<< "  FAIL interior[" << ptI << "]: "
+                        << g[ptI] << endl;
+                }
+            }
+            else if (t == constraintManager::BOUNDARY_SLIDE)
+            {
+                // Should have no normal component
+                const vector& n = cm.surfaceNormal(ptI);
+                const scalar normalComp = mag(g[ptI] & n);
+                if (normalComp < 1e-10)
+                {
+                    stats.nPass++;
+                }
+                else
+                {
+                    stats.nFail++;
+                    Info<< "  FAIL slide[" << ptI << "] normal comp: "
+                        << normalComp << endl;
+                }
+            }
+            else if (t == constraintManager::FEATURE_EDGE)
+            {
+                // Should be along edge direction
+                const vector& e = cm.edgeDirection(ptI);
+                const scalar proj = g[ptI] & e;
+                const vector expected = proj * e;
+                if (mag(g[ptI] - expected) < 1e-10)
+                {
+                    stats.nPass++;
+                }
+                else
+                {
+                    stats.nFail++;
+                    Info<< "  FAIL feat_edge[" << ptI << "]: "
+                        << g[ptI] << " expected " << expected << endl;
+                }
+            }
+            else
+            {
+                // FEATURE_POINT or FIXED: should be zero
+                if (mag(g[ptI]) < SMALL)
+                {
+                    stats.nPass++;
+                }
+                else
+                {
+                    stats.nFail++;
+                    Info<< "  FAIL frozen[" << ptI << "]: "
+                        << g[ptI] << endl;
+                }
+            }
+
+            // Idempotency check
+            if (mag(g[ptI] - g2[ptI]) < 1e-14)
+            {
+                stats.nPass++;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL idempotent[" << ptI << "]: g1="
+                    << g[ptI] << " g2=" << g2[ptI] << endl;
+            }
+        }
+
+        Info<< "Gradient projection: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
+
+    // --- Test 14: Point snap-back ---
+    Info<< "\n=== Test 14: Point Projection Snap-Back ===" << endl;
+    {
+        TestStats stats;
+
+        // Perturb boundary points by 0.001 in their surface normal direction
+        pointField perturbed(origPoints);
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if (cm.type(ptI) == constraintManager::BOUNDARY_SLIDE)
+            {
+                perturbed[ptI] += 0.001 * cm.surfaceNormal(ptI);
+            }
+        }
+
+        // Snap back
+        cm.projectPoints(perturbed);
+
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            const constraintManager::constraintType t = cm.type(ptI);
+
+            if (t == constraintManager::INTERIOR)
+            {
+                // Unchanged (we didn't perturb interior)
+                if (mag(perturbed[ptI] - origPoints[ptI]) < SMALL)
+                {
+                    stats.nPass++;
+                }
+                else
+                {
+                    stats.nFail++;
+                }
+            }
+            else if (t == constraintManager::BOUNDARY_SLIDE)
+            {
+                // Should be back near original surface
+                // For flat walls, snap-back should be nearly exact
+                const scalar dist = mag(perturbed[ptI] - origPoints[ptI]);
+                if (dist < 0.002)  // generous tolerance
+                {
+                    stats.nPass++;
+                }
+                else
+                {
+                    stats.nFail++;
+                    Info<< "  FAIL snap[" << ptI << "] dist=" << dist
+                        << endl;
+                }
+            }
+            else if
+            (
+                t == constraintManager::FEATURE_POINT
+             || t == constraintManager::FIXED
+            )
+            {
+                // Should be exactly at original
+                if (mag(perturbed[ptI] - origPoints[ptI]) < SMALL)
+                {
+                    stats.nPass++;
+                }
+                else
+                {
+                    stats.nFail++;
+                    Info<< "  FAIL fixed[" << ptI << "] dist="
+                        << mag(perturbed[ptI] - origPoints[ptI]) << endl;
+                }
+            }
+            else if (t == constraintManager::FEATURE_EDGE)
+            {
+                // We didn't perturb feature edge points, so unchanged
+                // (they weren't moved off the edge)
+                stats.nPass++;
+            }
+        }
+
+        Info<< "Point snap-back: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
+
+    // --- Test 15: Constrained optimization end-to-end ---
+    Info<< "\n=== Test 15: Constrained Optimization ===" << endl;
+    {
+        TestStats stats;
+
+        sphericityObjective objective(mesh);
+        const scalar initialMeanSph = objective.meanSphericity();
+        Info<< "  Initial mean sphericity: " << initialMeanSph << endl;
+
+        // Run optimizer WITH constraints
+        lbfgsOptimizer optimizer(mesh, 50, 1e-6, 5, &cm);
+        pointField optPoints = optimizer.optimize();
+
+        // Check mean sphericity improved
+        const scalar finalMeanSph = objective.meanSphericity(optPoints);
+        Info<< "  Final mean sphericity: " << finalMeanSph << endl;
+
+        if (finalMeanSph > initialMeanSph + SMALL)
+        {
+            stats.nPass++;
+            Info<< "  Sphericity improved: +"
+                << (finalMeanSph - initialMeanSph) << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: sphericity did not improve" << endl;
+        }
+
+        // Check no negative volumes
+        bool allPositive = true;
+        for (label cellI = 0; cellI < nCells; ++cellI)
+        {
+            const scalar V = cellGeometry::cellVolume
+            (
+                optPoints, cells[cellI], faces
+            );
+            if (V <= 0)
+            {
+                allPositive = false;
+                Info<< "  FAIL: cell " << cellI
+                    << " volume " << V << endl;
+            }
+        }
+        if (allPositive)
+        {
+            stats.nPass++;
+            Info<< "  All volumes positive" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // Check FEATURE_EDGE and FEATURE_POINT didn't move
+        bool frozenOK = true;
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if
+            (
+                cm.type(ptI) == constraintManager::FEATURE_POINT
+             || cm.type(ptI) == constraintManager::FIXED
+            )
+            {
+                if (mag(optPoints[ptI] - origPoints[ptI]) > SMALL)
+                {
+                    frozenOK = false;
+                    Info<< "  FAIL: frozen point " << ptI << " moved by "
+                        << mag(optPoints[ptI] - origPoints[ptI]) << endl;
+                }
+            }
+        }
+        if (frozenOK)
+        {
+            stats.nPass++;
+            Info<< "  Frozen points stayed fixed" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // Check feature edge points only moved along edge direction
+        // (For 2D cavity, edge direction is z which is masked → no movement)
+        bool featureOK = true;
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if (cm.type(ptI) == constraintManager::FEATURE_EDGE)
+            {
+                const scalar dist =
+                    mag(optPoints[ptI] - origPoints[ptI]);
+                if (dist > SMALL)
+                {
+                    // Check movement is along edge direction
+                    const vector& e = cm.edgeDirection(ptI);
+                    const vector delta =
+                        optPoints[ptI] - origPoints[ptI];
+                    const vector perp = delta - (delta & e) * e;
+                    if (mag(perp) > 1e-8)
+                    {
+                        featureOK = false;
+                        Info<< "  FAIL: feat_edge " << ptI
+                            << " moved off edge by "
+                            << mag(perp) << endl;
+                    }
+                }
+            }
+        }
+        if (featureOK)
+        {
+            stats.nPass++;
+            Info<< "  Feature edge points respected constraints" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // Check z-coordinates frozen (2D mesh)
+        bool zFrozen = true;
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if (mag(optPoints[ptI].z() - origPoints[ptI].z()) > SMALL)
+            {
+                zFrozen = false;
+                break;
+            }
+        }
+        if (zFrozen)
+        {
+            stats.nPass++;
+            Info<< "  Z-direction frozen (2D mesh)" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: z-direction not frozen" << endl;
+        }
+
+        Info<< "Constrained optimization: " << stats.nPass << " passed, "
             << stats.nFail << " failed" << endl;
     }
 

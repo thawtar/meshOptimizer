@@ -13,6 +13,7 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "lbfgsOptimizer.H"
+#include "constraintManager.H"
 #include "emptyPolyPatch.H"
 
 namespace Foam
@@ -25,13 +26,15 @@ lbfgsOptimizer::lbfgsOptimizer
     const polyMesh& mesh,
     label maxIterations,
     scalar gradientTolerance,
-    label memoryDepth
+    label memoryDepth,
+    const constraintManager* constraints
 )
 :
     mesh_(mesh),
     objective_(mesh),
     directionMask_(buildDirectionMask(mesh)),
     lineSearch_(mesh, objective_, directionMask_),
+    constraints_(constraints),
     sHistory_(memoryDepth),
     yHistory_(memoryDepth),
     rho_(memoryDepth, 0),
@@ -168,6 +171,12 @@ pointField lbfgsOptimizer::optimize()
     vectorField g(nPoints, vector(Zero));
     lineSearch_.evaluate(x, f, g);
 
+    // Project initial gradient to feasible space
+    if (constraints_)
+    {
+        constraints_->projectGradient(g);
+    }
+
     Info<< "L-BFGS: initial f = " << f
         << " (mean sphericity = " << -f << ")" << endl;
 
@@ -187,6 +196,12 @@ pointField lbfgsOptimizer::optimize()
         vectorField d = twoLoopRecursion(g);
         applyMask(d);
 
+        // Project direction to feasible space
+        if (constraints_)
+        {
+            constraints_->projectDirection(d);
+        }
+
         // Verify descent direction
         const scalar dg = wolfeLineSearch::vDot(g, d);
         if (dg >= 0)
@@ -196,6 +211,10 @@ pointField lbfgsOptimizer::optimize()
                 << iter << endl;
             d = -g;
             applyMask(d);
+            if (constraints_)
+            {
+                constraints_->projectDirection(d);
+            }
             historyCount_ = 0;
             historyStart_ = 0;
         }
@@ -212,19 +231,35 @@ pointField lbfgsOptimizer::optimize()
             break;
         }
 
-        // Compute s = x_{k+1} - x_k and y = g_{k+1} - g_k
-        vectorField s(nPoints);
-        vectorField y(nPoints);
-        forAll(s, k)
-        {
-            s[k] = alpha * d[k];
-            y[k] = gNew[k] - g[k];
-        }
+        // Save old position for s computation
+        const pointField xOld(x);
 
         // Update position
         forAll(x, k)
         {
-            x[k] += s[k];
+            x[k] += alpha * d[k];
+        }
+
+        // Snap points back to constraint surfaces
+        if (constraints_)
+        {
+            constraints_->projectPoints(x);
+        }
+
+        // Project new gradient for consistent L-BFGS history
+        if (constraints_)
+        {
+            constraints_->projectGradient(gNew);
+        }
+
+        // Compute s = x_{k+1} - x_k and y = g_{k+1} - g_k
+        // (s includes snap-back displacement, y uses projected gradients)
+        vectorField s(nPoints);
+        vectorField y(nPoints);
+        forAll(s, k)
+        {
+            s[k] = x[k] - xOld[k];
+            y[k] = gNew[k] - g[k];
         }
 
         // Push history (skips if y^T s <= 0)

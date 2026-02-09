@@ -3,6 +3,7 @@ geometry/cellGeometry.C
 objective/sphericityObjective.C
 optimizer/wolfeLineSearch.C
 optimizer/lbfgsOptimizer.C
+constraints/constraintManager.C
 quality/meshQualityReporter.C
 
 LIB = $(FOAM_USER_LIBBIN)/libSphericity

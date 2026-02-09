@@ -75,10 +75,10 @@ dF_obj/dP = dSph/dP * (1 - V_dev) - Sph * dV_dev/dP     [Eq. 17]
 meshOptimizer/
   src/
     sphericityOptimizeMesh/        # Main application (executable)
-      sphericityOptimizeMesh.C     # [Phase 1 - stub]
+      sphericityOptimizeMesh.C     # [Phase 2 - DONE] Full optimizer driver
       Make/files, Make/options
     testSphericity/                # FD gradient verification test app
-      testSphericity.C             # [Phase 1 - DONE]
+      testSphericity.C             # [Phase 2 - DONE] 11 tests (6 FD + 5 optimizer)
       Make/files, Make/options
     libSphericity/                 # Core library
       Make/files, Make/options
@@ -90,9 +90,8 @@ meshOptimizer/
         faceGeometry.H/C           # [Phase 1 - DONE] Eq. 5-8, 10 + derivatives
         cellGeometry.H/C           # [Phase 1 - DONE] Eq. 4, 9 + derivatives
       optimizer/
-        meshOptimizer.H/C          # [Phase 2] Abstract base
-        lbfgsOptimizer/            # [Phase 2] L-BFGS two-loop recursion (Eq. 12-13)
-        wolfeLineSearch/           # [Phase 2] Wolfe conditions for step length
+        lbfgsOptimizer.H/C         # [Phase 2 - DONE] L-BFGS two-loop recursion (Eq. 12-13)
+        wolfeLineSearch.H/C        # [Phase 2 - DONE] Wolfe conditions + volume safeguard
       constraints/
         pointConstraint.H/C        # [Phase 3] Abstract base (RTS)
         interiorPointConstraint/   # [Phase 3] Unconstrained
@@ -104,7 +103,7 @@ meshOptimizer/
       meshMotion/
         sphericityMotionSolver.H/C # [Phase 6] OpenFOAM motionSolver integration
       quality/
-        meshQualityReporter.H/C    # [Phase 2] Non-ortho, skewness, determinant reporting
+        meshQualityReporter.H/C    # [Phase 2 - DONE] Sphericity/volume statistics reporting
   test_cases/
   Allwmake
   Allwclean
@@ -292,10 +291,62 @@ Implemented and verified:
 Mean sphericity on intentionally-bad mesh: **0.652** (range 0.470 -- 0.850).
 The 1008 skipped face centre entries are z-direction derivatives on this 2D mesh (empty patches) -- correctly near-zero.
 
-### Phase 2: L-BFGS Optimizer
-- `lbfgsOptimizer`: two-loop recursion, history management
-- `wolfeLineSearch`: backtracking with strong Wolfe conditions
-- Verify monotonic objective increase on cavity case
+### Phase 2: L-BFGS Optimizer -- COMPLETE
+
+Implemented and verified:
+
+- **`wolfeLineSearch.H/C`**: Wolfe line search with volume safeguard
+  - `evaluate(points, f, g)` -- computes `f = -meanSphericity` and converts paper gradient to minimization gradient: `g[k] = -paperGrad[k] * M_k / nCells`, applies direction mask
+  - `allVolumesPositive(points)` -- checks all cell volumes > 0 using `cellGeometry::cellVolume`
+  - `search(x, d, f0, g0, fAlpha, gAlpha)` -- bracket-zoom Wolfe line search: initial alpha=1.0, rejects negative-volume steps, checks Armijo (`f <= f0 + c1*alpha*dg0`) and strong Wolfe (`|dgAlpha| <= c2*|dg0|`), bisects bracket, falls back to best Armijo step
+  - `vDot(a, b)` -- static vectorField dot product (`sum(a[i] & b[i])`)
+  - Stores `const polyMesh& mesh_`, `const sphericityObjective& objective_`, `const vectorField& directionMask_` (no stored `pointCells_` -- demand-driven data)
+
+- **`lbfgsOptimizer.H/C`**: L-BFGS optimizer with Nocedal two-loop recursion
+  - `buildDirectionMask(mesh)` -- static; detects `emptyPolyPatch` via `isA<>`, determines empty direction from face `areaNormal`, zeros mask component where `mag(n[comp]) > 0.5`
+  - `applyMask(v)` -- zeroes empty-direction components via `cmptMultiply`
+  - `pushHistory(s, y)` -- circular buffer; skips update if `y^T s <= SMALL` (preserves positive-definite Hessian approximation)
+  - `twoLoopRecursion(g)` -- Nocedal Algorithm 7.4: first loop (newest-to-oldest) computes alpha, second loop (oldest-to-newest) computes beta, initial Hessian scaling `gamma = (s^T y)/(y^T y)`, returns `-H*g`
+  - `optimize()` -- main loop: evaluate initial f/g, iterate with convergence check (`|g| < tol`), compute L-BFGS direction (steepest descent fallback if not descent), Wolfe line search, update history, return optimized `pointField`
+  - Constructor initializer order: `mesh_`, `objective_(mesh)`, `directionMask_(buildDirectionMask)`, `lineSearch_(mesh, objective_, directionMask_)` -- order matters for reference validity
+  - Hard-coded defaults: maxIter=100, gradTol=1e-6, memoryDepth=10, c1=1e-4, c2=0.9
+
+- **`meshQualityReporter.H/C`**: Mesh quality statistics
+  - `reportSphericity()` / `reportSphericity(points)` -- prints min/max/mean sphericity
+  - `reportVolumes()` / `reportVolumes(points)` -- prints min/max volume, negative count
+  - Accessor methods: `minSphericity()`, `maxSphericity()`, `minVolume()`, `negativeVolumeCount()` -- each with no-arg and pointField overloads
+
+- **`sphericityOptimizeMesh.C`**: Full optimizer application driver
+  - Creates `meshQualityReporter`, reports initial quality
+  - Creates `lbfgsOptimizer`, calls `optimize()`
+  - Calls `mesh.movePoints(optimizedPoints)` (single movePoints after optimization)
+  - Increments time (`++runTime`), sets instance, writes optimized mesh to new time directory
+  - Reports final quality
+
+- **`testSphericity.C`**: Extended with 5 new tests (Tests 7-11)
+  - Test 7: Direction mask -- verifies `(1,1,0)` for all 50 points on z-empty mesh
+  - Test 8: Minimization gradient FD -- verifies `f = -meanSph` exactly and `g` matches FD of `-meanSph` with direction mask applied
+  - Test 9: Line search -- verifies descent direction (`dg0 < 0`), `alpha > 0`, Armijo condition, positive volumes, objective decrease
+  - Test 10: L-BFGS end-to-end -- verifies sphericity improves, no negative volumes, `iterations > 0`, z-coordinates frozen, min sphericity maintained
+  - Test 11: Quality reporter -- verifies min/max sphericity and volume statistics match manual computation
+
+**Test results on cavity mesh (50 points, 16 cells):**
+
+| Test | Description | Result |
+|------|-------------|--------|
+| 1-6 | Phase 1 FD gradient verification | All pass (unchanged) |
+| 7 | Direction mask (2D empty patch) | Pass: all 50 points have mask (1,1,0) |
+| 8 | Minimization gradient FD | Pass: analytical matches FD within 1e-6 |
+| 9 | Wolfe line search | Pass: alpha > 0, Armijo satisfied, volumes positive |
+| 10 | L-BFGS end-to-end optimization | Pass: sphericity improves, no negative volumes |
+| 11 | Quality reporter consistency | Pass: accessors match manual computation |
+
+**Optimization results on cavity mesh:**
+- Mean sphericity: **0.652 -> 0.735** (+12.7%)
+- Min sphericity: **0.470 -> 0.547** (+16.3%)
+- Negative volumes: **0** throughout optimization
+- Iterations: **50** (hard limit, not gradient convergence)
+- Z-coordinates: frozen at original values (2D mesh)
 
 ### Phase 3: Constraints
 - `constraintManager`: point classification
@@ -345,6 +396,12 @@ The 1008 skipped face centre entries are z-direction derivatives on this 2D mesh
 8. **Eq. 2 gradient vs. mean sphericity gradient.** `G_P = (1/M) * sum(dSph_n/dP)` is the paper's optimization gradient, NOT `d(meanSph)/dP`. The relationship is: `d(meanSph)/dP = G_P * M / nCells`. FD tests must account for this.
 
 9. **FD tests need absolute tolerance** (~1e-8) for near-zero values. Relative tolerance alone causes false failures when both analytical and numerical values are in the floating-point noise floor.
+
+10. **Do NOT store `mesh.pointCells()` as a member reference.** `pointCells()` is demand-driven data that gets invalidated by `fvMesh::movePoints()`. Always access via `mesh_.pointCells()` directly when needed. Same applies to other demand-driven topology data.
+
+11. **`face::areaNormal()` is safe for direction detection** (e.g., finding the empty-patch normal direction) but NOT for gradient computation. The restriction in note 2 applies only to gradient/derivative calculations.
+
+12. **Test case cleanup.** After running `sphericityOptimizeMesh`, the test case contains optimized mesh data. Before re-running tests: `rm -rf 0 1 && cp -r constant/polyMesh_intentionally_bad constant/polyMesh`.
 
 ---
 
