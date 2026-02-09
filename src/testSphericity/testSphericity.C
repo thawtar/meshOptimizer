@@ -15,8 +15,14 @@ Description
     Compares analytical gradients against central-difference approximations
     for face geometry, cell geometry, and full sphericity.
 
-    Phase 2 tests (7-10): L-BFGS optimizer, Wolfe line search, direction
+    Phase 2 tests (7-11): L-BFGS optimizer, Wolfe line search, direction
     mask, and mesh quality reporter verification.
+
+    Phase 3 tests (12-15): Constraint manager, gradient projection,
+    point snap-back, and constrained optimization.
+
+    Phase 4 tests (16-19): Volume deviation gradient, composite gradient,
+    layer detection, and layer-constrained optimization.
 
 \*---------------------------------------------------------------------------*/
 
@@ -28,6 +34,8 @@ Description
 #include "wolfeLineSearch.H"
 #include "meshQualityReporter.H"
 #include "constraintManager.H"
+#include "volumeDeviationObjective.H"
+#include "compositeObjective.H"
 
 using namespace Foam;
 
@@ -1376,6 +1384,534 @@ int main(int argc, char *argv[])
         }
 
         Info<< "Constrained optimization: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
+
+    // ===================================================================
+    // Phase 4 Tests: Volume Deviation, Composite Objective, Layer Cells
+    // ===================================================================
+
+    // --- Test 16: Volume deviation gradient FD ---
+    // Verify dV_dev/dP matches finite-difference of V_dev for all points
+    Info<< "\n=== Test 16: Volume Deviation Gradient (Eq. 14-15) ===" << endl;
+    {
+        volumeDeviationObjective vdevObj(mesh);
+        TestStats stats;
+
+        // Print V_dev for a few points as diagnostic
+        for (label ptI = 0; ptI < min(label(5), nPoints); ++ptI)
+        {
+            Info<< "  V_dev[" << ptI << "] = "
+                << vdevObj.volumeDeviation(ptI, origPoints) << endl;
+        }
+
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            const vector analytical =
+                vdevObj.dVolumeDeviation_dPoint(ptI, origPoints);
+
+            vector numerical(Zero);
+            for (label comp = 0; comp < 3; ++comp)
+            {
+                pointField ptsPlus(origPoints);
+                pointField ptsMinus(origPoints);
+                ptsPlus[ptI][comp] += eps;
+                ptsMinus[ptI][comp] -= eps;
+
+                const scalar vdevPlus =
+                    vdevObj.volumeDeviation(ptI, ptsPlus);
+                const scalar vdevMinus =
+                    vdevObj.volumeDeviation(ptI, ptsMinus);
+
+                numerical[comp] =
+                    (vdevPlus - vdevMinus) / (2.0 * eps);
+            }
+
+            checkGradient("dVdev/dP", analytical, numerical, ptI, stats);
+        }
+
+        Info<< "Volume deviation gradient: " << stats.nPass << " passed, "
+            << stats.nFail << " failed, " << stats.nSkip
+            << " skipped (near-zero)" << endl;
+    }
+
+
+    // --- Test 17: Composite gradient FD ---
+    // For layer points: verify gradient matches FD of f = avgSph*(1-V_dev)
+    // For non-layer points: verify gradient matches sphericityObjective
+    Info<< "\n=== Test 17: Composite Gradient (Eq. 16-17) ===" << endl;
+    {
+        sphericityObjective sphObj(mesh);
+        volumeDeviationObjective vdevObj(mesh);
+
+        // Mark first 9 interior points as "layer" for testing
+        boolList isLayer(nPoints, false);
+        label layerCount = 0;
+        for (label ptI = 0; ptI < nPoints && layerCount < 9; ++ptI)
+        {
+            if (cm.type(ptI) == constraintManager::INTERIOR)
+            {
+                isLayer[ptI] = true;
+                layerCount++;
+            }
+        }
+
+        Info<< "  Testing with " << layerCount
+            << " artificial layer points" << endl;
+
+        compositeObjective compObj(mesh, isLayer);
+        const vectorField compGrad = compObj.gradient(origPoints);
+        const vectorField sphGrad = sphObj.gradient(origPoints);
+        const labelListList& ptCells = mesh.pointCells();
+
+        TestStats stats;
+
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if (isLayer[ptI])
+            {
+                // FD of per-point composite objective:
+                //   f_P = avgSph(P) * (1 - V_dev(P))
+                const labelList& pc = ptCells[ptI];
+                const label M = pc.size();
+
+                vector numerical(Zero);
+                for (label comp = 0; comp < 3; ++comp)
+                {
+                    pointField ptsPlus(origPoints);
+                    pointField ptsMinus(origPoints);
+                    ptsPlus[ptI][comp] += eps;
+                    ptsMinus[ptI][comp] -= eps;
+
+                    // Average sphericity at perturbed points
+                    scalar avgSphPlus = 0;
+                    scalar avgSphMinus = 0;
+                    for (label ci = 0; ci < M; ++ci)
+                    {
+                        avgSphPlus +=
+                            sphObj.cellSphericity(pc[ci], ptsPlus);
+                        avgSphMinus +=
+                            sphObj.cellSphericity(pc[ci], ptsMinus);
+                    }
+                    avgSphPlus /= scalar(M);
+                    avgSphMinus /= scalar(M);
+
+                    // Volume deviation at perturbed points
+                    const scalar vdevPlus =
+                        vdevObj.volumeDeviation(ptI, ptsPlus);
+                    const scalar vdevMinus =
+                        vdevObj.volumeDeviation(ptI, ptsMinus);
+
+                    // Composite per-point objective
+                    const scalar fPlus =
+                        avgSphPlus * (1.0 - vdevPlus);
+                    const scalar fMinus =
+                        avgSphMinus * (1.0 - vdevMinus);
+
+                    numerical[comp] =
+                        (fPlus - fMinus) / (2.0 * eps);
+                }
+
+                checkGradient
+                (
+                    "dFobj/dP", compGrad[ptI], numerical, ptI, stats
+                );
+            }
+            else
+            {
+                // Non-layer: gradient must match sphericityObjective
+                checkGradient
+                (
+                    "sphGrad", compGrad[ptI], sphGrad[ptI], ptI, stats
+                );
+            }
+        }
+
+        Info<< "Composite gradient: " << stats.nPass << " passed, "
+            << stats.nFail << " failed, " << stats.nSkip
+            << " skipped (near-zero)" << endl;
+    }
+
+
+    // --- Test 18: Layer cell detection ---
+    // Verify detection logic and LAYER_CELL constraint projection
+    Info<< "\n=== Test 18: Layer Cell Detection ===" << endl;
+    {
+        TestStats stats;
+
+        // Build patches sub-dict for layer tests
+        dictionary patchesDictLayer;
+        {
+            dictionary pd;
+            pd.add("type", word("slide"));
+            patchesDictLayer.add("movingWall", pd);
+        }
+        {
+            dictionary pd;
+            pd.add("type", word("slide"));
+            patchesDictLayer.add("fixedWalls", pd);
+        }
+
+        // Test A: High threshold (4.0) → no layer cells on cavity mesh
+        dictionary layerDictHigh;
+        layerDictHigh.add("featureAngle", scalar(30));
+        layerDictHigh.add("detectLayers", true);
+        layerDictHigh.add("layerAspectRatioThreshold", scalar(4.0));
+        layerDictHigh.add("patches", patchesDictLayer);
+
+        constraintManager cmHigh(mesh, layerDictHigh);
+        const label nLayerHigh =
+            cmHigh.countType(constraintManager::LAYER_CELL);
+
+        if (nLayerHigh == 0)
+        {
+            stats.nPass++;
+            Info<< "  High threshold (4.0): 0 layer cells (correct)" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: expected 0 layer cells with threshold 4.0, got "
+                << nLayerHigh << endl;
+        }
+
+        // Total must sum to nPoints (including LAYER_CELL)
+        {
+            const label total =
+                cmHigh.countType(constraintManager::INTERIOR)
+              + cmHigh.countType(constraintManager::BOUNDARY_SLIDE)
+              + cmHigh.countType(constraintManager::FEATURE_EDGE)
+              + cmHigh.countType(constraintManager::FEATURE_POINT)
+              + cmHigh.countType(constraintManager::FIXED)
+              + nLayerHigh;
+
+            if (total == nPoints)
+            {
+                stats.nPass++;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: total " << total
+                    << " != nPoints " << nPoints << endl;
+            }
+        }
+
+        // Test B: Zero threshold → all wall-adjacent interior points
+        //         become LAYER_CELL
+        dictionary layerDictLow;
+        layerDictLow.add("featureAngle", scalar(30));
+        layerDictLow.add("detectLayers", true);
+        layerDictLow.add("layerAspectRatioThreshold", scalar(0.0));
+        layerDictLow.add("patches", patchesDictLayer);
+
+        constraintManager cmLow(mesh, layerDictLow);
+        const label nLayerLow =
+            cmLow.countType(constraintManager::LAYER_CELL);
+
+        if (nLayerLow > 0)
+        {
+            stats.nPass++;
+            Info<< "  Low threshold (0.0): " << nLayerLow
+                << " layer cells" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: expected >0 layer cells with threshold 0"
+                << endl;
+        }
+
+        // LAYER_CELL points must have been INTERIOR before reclassification
+        // (boundary/feature/fixed points should not become LAYER_CELL)
+        bool allFromInterior = true;
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if (cmLow.type(ptI) == constraintManager::LAYER_CELL)
+            {
+                // In the high-threshold case (no layers), this point
+                // should have been classified as INTERIOR
+                if (cmHigh.type(ptI) != constraintManager::INTERIOR)
+                {
+                    allFromInterior = false;
+                    Info<< "  FAIL: layer point " << ptI
+                        << " was type " << label(cmHigh.type(ptI))
+                        << " (expected INTERIOR=0)" << endl;
+                }
+            }
+        }
+        if (allFromInterior)
+        {
+            stats.nPass++;
+            Info<< "  All layer points sourced from interior" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // Layer normals must be unit vectors
+        bool normalsOK = true;
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if (cmLow.type(ptI) == constraintManager::LAYER_CELL)
+            {
+                const vector& n = cmLow.layerNormal(ptI);
+                if (mag(mag(n) - 1.0) > 1e-6)
+                {
+                    normalsOK = false;
+                    Info<< "  FAIL: layerNormal[" << ptI
+                        << "] mag=" << mag(n) << endl;
+                }
+            }
+        }
+        if (normalsOK)
+        {
+            stats.nPass++;
+            Info<< "  Layer normals are unit vectors" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // LAYER_CELL gradient projection: normal component removed
+        {
+            const vector testVec(1.0, 1.0, 1.0);
+            vectorField gTest(nPoints, testVec);
+            cmLow.projectGradient(gTest);
+
+            bool projOK = true;
+            for (label ptI = 0; ptI < nPoints; ++ptI)
+            {
+                if (cmLow.type(ptI) == constraintManager::LAYER_CELL)
+                {
+                    const vector& n = cmLow.layerNormal(ptI);
+                    const scalar normalComp = mag(gTest[ptI] & n);
+                    if (normalComp > 1e-10)
+                    {
+                        projOK = false;
+                        Info<< "  FAIL: layer grad[" << ptI
+                            << "] normal component " << normalComp
+                            << endl;
+                    }
+                }
+            }
+            if (projOK)
+            {
+                stats.nPass++;
+                Info<< "  Layer projection removes normal component"
+                    << endl;
+            }
+            else
+            {
+                stats.nFail++;
+            }
+        }
+
+        // Idempotency: projecting twice == projecting once
+        {
+            const vector testVec(1.0, 2.0, 3.0);
+            vectorField g1(nPoints, testVec);
+            cmLow.projectGradient(g1);
+            vectorField g2(g1);
+            cmLow.projectGradient(g2);
+
+            bool idempotent = true;
+            for (label ptI = 0; ptI < nPoints; ++ptI)
+            {
+                if (cmLow.type(ptI) == constraintManager::LAYER_CELL)
+                {
+                    if (mag(g1[ptI] - g2[ptI]) > 1e-14)
+                    {
+                        idempotent = false;
+                        break;
+                    }
+                }
+            }
+            if (idempotent)
+            {
+                stats.nPass++;
+                Info<< "  Layer projection is idempotent" << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: layer projection not idempotent" << endl;
+            }
+        }
+
+        cmLow.report();
+
+        Info<< "Layer detection: " << stats.nPass << " passed, "
+            << stats.nFail << " failed" << endl;
+    }
+
+
+    // --- Test 19: End-to-end optimization with layer constraints ---
+    Info<< "\n=== Test 19: Layer-Constrained Optimization ===" << endl;
+    {
+        TestStats stats;
+
+        // Build constraint dict with forced layer detection (threshold 0)
+        dictionary layerDictE2E;
+        layerDictE2E.add("featureAngle", scalar(30));
+        layerDictE2E.add("detectLayers", true);
+        layerDictE2E.add("layerAspectRatioThreshold", scalar(0.0));
+        {
+            dictionary patchesDictE2E;
+            {
+                dictionary pd;
+                pd.add("type", word("slide"));
+                patchesDictE2E.add("movingWall", pd);
+            }
+            {
+                dictionary pd;
+                pd.add("type", word("slide"));
+                patchesDictE2E.add("fixedWalls", pd);
+            }
+            layerDictE2E.add("patches", patchesDictE2E);
+        }
+
+        constraintManager cmE2E(mesh, layerDictE2E);
+        cmE2E.report();
+
+        const label nLayerPts =
+            cmE2E.countType(constraintManager::LAYER_CELL);
+        Info<< "  Layer points: " << nLayerPts << endl;
+
+        sphericityObjective sphObj(mesh);
+        const scalar initialMeanSph = sphObj.meanSphericity();
+        Info<< "  Initial mean sphericity: " << initialMeanSph << endl;
+
+        // Run optimizer with layer constraints
+        lbfgsOptimizer optimizer(mesh, 50, 1e-6, 5, &cmE2E);
+        pointField optPoints = optimizer.optimize();
+
+        const scalar finalMeanSph = sphObj.meanSphericity(optPoints);
+        Info<< "  Final mean sphericity: " << finalMeanSph << endl;
+
+        // Sphericity should improve (or at least not degrade)
+        if (finalMeanSph >= initialMeanSph - SMALL)
+        {
+            stats.nPass++;
+            Info<< "  Sphericity maintained/improved: "
+                << initialMeanSph << " -> " << finalMeanSph << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: sphericity degraded" << endl;
+        }
+
+        // No negative volumes
+        bool allPositive = true;
+        for (label cellI = 0; cellI < nCells; ++cellI)
+        {
+            const scalar V = cellGeometry::cellVolume
+            (
+                optPoints, cells[cellI], faces
+            );
+            if (V <= 0)
+            {
+                allPositive = false;
+                Info<< "  FAIL: cell " << cellI
+                    << " volume " << V << endl;
+            }
+        }
+        if (allPositive)
+        {
+            stats.nPass++;
+            Info<< "  All volumes positive" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // Layer points: wall-normal displacement must be ~0
+        bool layerConstraintOK = true;
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if (cmE2E.type(ptI) == constraintManager::LAYER_CELL)
+            {
+                const vector& n = cmE2E.layerNormal(ptI);
+                const vector delta = optPoints[ptI] - origPoints[ptI];
+                const scalar normalDisp = mag(delta & n);
+                if (normalDisp > 1e-6)
+                {
+                    layerConstraintOK = false;
+                    Info<< "  FAIL: layer point " << ptI
+                        << " moved " << normalDisp
+                        << " in wall-normal direction" << endl;
+                    break;
+                }
+            }
+        }
+        if (layerConstraintOK)
+        {
+            stats.nPass++;
+            Info<< "  Layer points: wall-normal displacement ~0" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // Feature/fixed points frozen
+        bool frozenOK = true;
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if
+            (
+                cmE2E.type(ptI) == constraintManager::FEATURE_POINT
+             || cmE2E.type(ptI) == constraintManager::FIXED
+            )
+            {
+                if (mag(optPoints[ptI] - origPoints[ptI]) > SMALL)
+                {
+                    frozenOK = false;
+                    Info<< "  FAIL: frozen point " << ptI << " moved"
+                        << endl;
+                }
+            }
+        }
+        if (frozenOK)
+        {
+            stats.nPass++;
+            Info<< "  Frozen points stayed fixed" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+        }
+
+        // Z-direction frozen (2D mesh)
+        bool zFrozen = true;
+        for (label ptI = 0; ptI < nPoints; ++ptI)
+        {
+            if
+            (
+                mag(optPoints[ptI].z() - origPoints[ptI].z()) > SMALL
+            )
+            {
+                zFrozen = false;
+                break;
+            }
+        }
+        if (zFrozen)
+        {
+            stats.nPass++;
+            Info<< "  Z-direction frozen (2D mesh)" << endl;
+        }
+        else
+        {
+            stats.nFail++;
+            Info<< "  FAIL: z-direction not frozen" << endl;
+        }
+
+        Info<< "Layer optimization: " << stats.nPass << " passed, "
             << stats.nFail << " failed" << endl;
     }
 

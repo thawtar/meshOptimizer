@@ -38,10 +38,11 @@
 
 # 8 "<command-line>" 2
 # 1 "Make/options"
-EXE_INC = -I$(LIB_SRC)/finiteVolume/lnInclude -I$(LIB_SRC)/meshTools/lnInclude
+EXE_INC = -I$(LIB_SRC)/finiteVolume/lnInclude -I$(LIB_SRC)/meshTools/lnInclude -I$(LIB_SRC)/surfMesh/lnInclude
 
 
 
-LIB_LIBS = -lfiniteVolume -lmeshTools
+
+LIB_LIBS = -lfiniteVolume -lmeshTools -lsurfMesh
 
 # options
