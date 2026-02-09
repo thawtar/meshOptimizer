@@ -1,0 +1,5 @@
+geometry/faceGeometry.C
+geometry/cellGeometry.C
+objective/sphericityObjective.C
+
+LIB = $(FOAM_USER_LIBBIN)/libSphericity

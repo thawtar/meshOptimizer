@@ -1,0 +1,7 @@
+#!/bin/bash
+cd "${0%/*}" || exit
+. ${WM_PROJECT_DIR:?}/bin/tools/RunFunctions
+
+wmake libso src/libSphericity
+wmake src/sphericityOptimizeMesh
+wmake src/testSphericity

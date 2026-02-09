@@ -1,2 +1,8 @@
 # test_cases
 /test_cases
+
+
+# compiler outputs
+*.o
+*.obj
+*.dep

@@ -1,0 +1,5 @@
+#!/bin/bash
+cd "${0%/*}" || exit
+wclean src/libSphericity
+wclean src/sphericityOptimizeMesh
+wclean src/testSphericity
