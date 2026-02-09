@@ -15,7 +15,9 @@
       "Bash(git commit:*)",
       "Bash(git config:*)",
       "Bash(git rm:*)",
-      "Bash(git status:*)"
+      "Bash(git status:*)",
+      "Bash(nm:*)",
+      "Bash(wclean:*)"
     ]
   }
 }
