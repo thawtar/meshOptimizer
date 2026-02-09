@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(echo:*)",
+      "Bash(chmod:*)",
+      "Bash(source:*)",
+      "Bash(./Allwmake:*)",
+      "Bash(env:*)",
+      "Bash(testSphericity)",
+      "Bash(wmake:*)",
+      "Bash(./Allwclean:*)",
+      "Bash(bash:*)",
+      "Bash(git init:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git config:*)",
+      "Bash(git rm:*)"
+    ]
+  }
+}

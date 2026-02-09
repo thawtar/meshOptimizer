@@ -1,0 +1,4 @@
+SOURCE = \
+testSphericity.C \
+
+# sources

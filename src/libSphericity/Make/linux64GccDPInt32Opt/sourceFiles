@@ -1,0 +1,6 @@
+SOURCE = \
+geometry/faceGeometry.C \
+geometry/cellGeometry.C \
+objective/sphericityObjective.C \
+
+# sources

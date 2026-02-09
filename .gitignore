@@ -2,7 +2,9 @@
 /test_cases
 
 
-# compiler outputs
+# OpenFOAM build artifacts
+lnInclude/
+Make/linux64*
 *.o
 *.obj
 *.dep
