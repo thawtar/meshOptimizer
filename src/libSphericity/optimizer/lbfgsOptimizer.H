@@ -61,6 +61,11 @@ class lbfgsOptimizer
     scalar gradientTolerance_;
     label iterationCount_;
 
+    // Robustness parameters
+    scalar relaxation_;                // Global under-relaxation factor
+    scalar maxDisplacementFraction_;   // Max displacement as fraction of cell size
+    scalarField charLength_;           // Per-point characteristic length
+
     // Apply direction mask: zero empty-direction components
     void applyMask(vectorField& v) const;
 
@@ -79,7 +84,12 @@ public:
         label maxIterations = 100,
         scalar gradientTolerance = 1e-6,
         label memoryDepth = 10,
-        const constraintManager* constraints = nullptr
+        const constraintManager* constraints = nullptr,
+        scalar relaxation = 1.0,
+        scalar maxDisplacementFraction = 0.5,
+        scalar c1 = 1e-4,
+        scalar c2 = 0.9,
+        label maxLineSearchIter = 20
     );
 
     // Run optimization, return optimized point positions
@@ -101,6 +111,9 @@ public:
         const polyMesh& mesh,
         const constraintManager* constraints
     );
+
+    // Build per-point characteristic length (cbrt of min adjacent cell volume)
+    static scalarField buildCharLength(const polyMesh& mesh);
 };
 
 }

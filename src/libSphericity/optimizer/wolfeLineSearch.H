@@ -66,9 +66,14 @@ public:
     // Check all cell volumes > 0 using cellGeometry
     bool allVolumesPositive(const pointField& points) const;
 
+    // Count faces with negative pyramid volumes (inverted faces)
+    // Uses OpenFOAM face::centre/areaNormal (safe for quality check)
+    label countNegativePyramids(const pointField& points) const;
+
     // Wolfe line search along direction d from position x
     // Returns alpha > 0 on success, 0 on failure
     // On success, sets fAlpha = f(x + alpha*d) and gAlpha = g(x + alpha*d)
+    // maxAlpha caps the step length (for displacement clamping / relaxation)
     scalar search
     (
         const pointField& x,
@@ -76,7 +81,8 @@ public:
         scalar f0,
         const vectorField& g0,
         scalar& fAlpha,
-        vectorField& gAlpha
+        vectorField& gAlpha,
+        scalar maxAlpha = GREAT
     ) const;
 
     // Dot product of two vectorFields (sum of component-wise dot products)

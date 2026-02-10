@@ -92,6 +92,54 @@ bool wolfeLineSearch::allVolumesPositive(const pointField& points) const
 }
 
 
+label wolfeLineSearch::countNegativePyramids(const pointField& points) const
+{
+    const cellList& cells = mesh_.cells();
+    const faceList& faces = mesh_.faces();
+
+    label count = 0;
+
+    for (label cellI = 0; cellI < mesh_.nCells(); ++cellI)
+    {
+        const cell& c = cells[cellI];
+
+        // Cell centre = average of face centres
+        point cc(Zero);
+        forAll(c, fi)
+        {
+            cc += faces[c[fi]].centre(points);
+        }
+        cc /= scalar(c.size());
+
+        // Check each face pyramid: (faceCentre - cellCentre) & areaNormal > 0
+        forAll(c, fi)
+        {
+            const face& f = faces[c[fi]];
+            const point fc = f.centre(points);
+            const vector an = f.areaNormal(points);
+
+            // For owner cells, normal points outward
+            // For neighbour cells, normal points inward (flip sign)
+            scalar sign = 1.0;
+            if (c[fi] < mesh_.nInternalFaces())
+            {
+                if (mesh_.faceNeighbour()[c[fi]] == cellI)
+                {
+                    sign = -1.0;
+                }
+            }
+
+            const scalar pyr = sign * ((fc - cc) & an);
+            if (pyr <= 0)
+            {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+
 scalar wolfeLineSearch::search
 (
     const pointField& x,
@@ -99,7 +147,8 @@ scalar wolfeLineSearch::search
     scalar f0,
     const vectorField& g0,
     scalar& fAlpha,
-    vectorField& gAlpha
+    vectorField& gAlpha,
+    scalar maxAlpha
 ) const
 {
     // Directional derivative at alpha=0
@@ -111,9 +160,12 @@ scalar wolfeLineSearch::search
         return 0;
     }
 
+    // Count initial bad pyramids so we only reject steps that make it worse
+    const label initialBadPyramids = countNegativePyramids(x);
+
     scalar alphaLo = 0;
     scalar alphaHi = -1;  // negative = not yet set
-    scalar alpha = 1.0;   // Standard initial step for L-BFGS
+    scalar alpha = min(scalar(1.0), maxAlpha);  // Capped initial step
 
     // Track best step satisfying Armijo (fallback if curvature not met)
     scalar bestAlpha = 0;
@@ -125,9 +177,13 @@ scalar wolfeLineSearch::search
 
         bool shrinkUpper = false;
 
-        if (!allVolumesPositive(xTrial))
+        if
+        (
+            !allVolumesPositive(xTrial)
+         || countNegativePyramids(xTrial) > initialBadPyramids
+        )
         {
-            // Negative volumes: must use smaller step
+            // Negative volumes or inverted pyramids: must use smaller step
             shrinkUpper = true;
         }
         else
@@ -184,7 +240,7 @@ scalar wolfeLineSearch::search
         else
         {
             // No upper bracket yet: expand
-            alpha = min(2.0 * alpha, 10.0);
+            alpha = min(2.0 * alpha, maxAlpha);
         }
     }
 

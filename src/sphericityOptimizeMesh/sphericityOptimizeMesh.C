@@ -54,6 +54,16 @@ int main(int argc, char *argv[])
         IOobject::NO_WRITE
     );
 
+    // Optimizer defaults
+    label maxIterations = 100;
+    scalar gradientTolerance = 1e-6;
+    label memoryDepth = 10;
+    scalar relaxation = 1.0;
+    scalar maxDisplacementFraction = 0.5;
+    scalar c1 = 1e-4;
+    scalar c2 = 0.9;
+    label maxLineSearchIter = 20;
+
     if (dictIO.typeHeaderOk<IOdictionary>(true))
     {
         IOdictionary dict(dictIO);
@@ -66,10 +76,39 @@ int main(int argc, char *argv[])
             );
             constraints->report();
         }
+
+        if (dict.found("optimizer"))
+        {
+            const dictionary& optDict = dict.subDict("optimizer");
+            maxIterations =
+                optDict.getOrDefault<label>("maxIterations", 100);
+            gradientTolerance =
+                optDict.getOrDefault<scalar>("tolerance", 1e-6);
+            memoryDepth =
+                optDict.getOrDefault<label>("memoryDepth", 10);
+            relaxation =
+                optDict.getOrDefault<scalar>("relaxation", 1.0);
+            maxDisplacementFraction =
+                optDict.getOrDefault<scalar>("maxDisplacementFraction", 0.5);
+
+            if (optDict.found("lineSearch"))
+            {
+                const dictionary& lsDict = optDict.subDict("lineSearch");
+                c1 = lsDict.getOrDefault<scalar>("c1", 1e-4);
+                c2 = lsDict.getOrDefault<scalar>("c2", 0.9);
+                maxLineSearchIter =
+                    lsDict.getOrDefault<label>("maxIter", 20);
+            }
+        }
     }
 
     // Run L-BFGS optimizer
-    lbfgsOptimizer optimizer(mesh, 100, 1e-6, 10, constraints.get());
+    lbfgsOptimizer optimizer
+    (
+        mesh, maxIterations, gradientTolerance, memoryDepth,
+        constraints.get(), relaxation, maxDisplacementFraction,
+        c1, c2, maxLineSearchIter
+    );
     pointField optimizedPoints = optimizer.optimize();
 
     // Move mesh to optimized positions

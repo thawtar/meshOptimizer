@@ -14,6 +14,7 @@ License
 
 #include "lbfgsOptimizer.H"
 #include "constraintManager.H"
+#include "cellGeometry.H"
 #include "emptyPolyPatch.H"
 
 namespace Foam
@@ -27,14 +28,19 @@ lbfgsOptimizer::lbfgsOptimizer
     label maxIterations,
     scalar gradientTolerance,
     label memoryDepth,
-    const constraintManager* constraints
+    const constraintManager* constraints,
+    scalar relaxation,
+    scalar maxDisplacementFraction,
+    scalar c1,
+    scalar c2,
+    label maxLineSearchIter
 )
 :
     mesh_(mesh),
     constraints_(constraints),
     objective_(mesh, buildLayerMask(mesh, constraints)),
     directionMask_(buildDirectionMask(mesh)),
-    lineSearch_(mesh, objective_, directionMask_),
+    lineSearch_(mesh, objective_, directionMask_, c1, c2, maxLineSearchIter),
     sHistory_(memoryDepth),
     yHistory_(memoryDepth),
     rho_(memoryDepth, 0),
@@ -43,7 +49,10 @@ lbfgsOptimizer::lbfgsOptimizer
     historyStart_(0),
     maxIterations_(maxIterations),
     gradientTolerance_(gradientTolerance),
-    iterationCount_(0)
+    iterationCount_(0),
+    relaxation_(relaxation),
+    maxDisplacementFraction_(maxDisplacementFraction),
+    charLength_(buildCharLength(mesh))
 {}
 
 
@@ -219,10 +228,24 @@ pointField lbfgsOptimizer::optimize()
             historyStart_ = 0;
         }
 
+        // Compute max safe alpha from displacement clamping
+        scalar maxAlpha = relaxation_;
+        forAll(d, k)
+        {
+            const scalar magD = mag(d[k]);
+            if (magD > SMALL)
+            {
+                const scalar limit =
+                    maxDisplacementFraction_ * charLength_[k] / magD;
+                maxAlpha = min(maxAlpha, limit);
+            }
+        }
+
         // Line search
         scalar fNew;
         vectorField gNew(nPoints, vector(Zero));
-        const scalar alpha = lineSearch_.search(x, d, f, g, fNew, gNew);
+        const scalar alpha =
+            lineSearch_.search(x, d, f, g, fNew, gNew, maxAlpha);
 
         if (alpha <= 0)
         {
@@ -344,6 +367,44 @@ boolList lbfgsOptimizer::buildLayerMask
         return constraints->layerPointMask();
     }
     return boolList(mesh.nPoints(), false);
+}
+
+
+scalarField lbfgsOptimizer::buildCharLength(const polyMesh& mesh)
+{
+    const label nPoints = mesh.nPoints();
+    const cellList& cells = mesh.cells();
+    const faceList& faces = mesh.faces();
+    const labelListList& pointCells = mesh.pointCells();
+
+    scalarField charLen(nPoints, GREAT);
+
+    for (label ptI = 0; ptI < nPoints; ++ptI)
+    {
+        const labelList& pc = pointCells[ptI];
+
+        scalar minVol = GREAT;
+        forAll(pc, ci)
+        {
+            const scalar V = cellGeometry::cellVolume
+            (
+                mesh.points(), cells[pc[ci]], faces
+            );
+            minVol = min(minVol, V);
+        }
+
+        if (minVol > SMALL)
+        {
+            charLen[ptI] = Foam::cbrt(minVol);
+        }
+        else
+        {
+            // Fallback for degenerate cells
+            charLen[ptI] = SMALL;
+        }
+    }
+
+    return charLen;
 }
 
 }
