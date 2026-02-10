@@ -75,10 +75,10 @@ dF_obj/dP = dSph/dP * (1 - V_dev) - Sph * dV_dev/dP     [Eq. 17]
 meshOptimizer/
   src/
     sphericityOptimizeMesh/        # Main application (executable)
-      sphericityOptimizeMesh.C     # [Phase 2 - DONE] Full optimizer driver
+      sphericityOptimizeMesh.C     # [Robustness - DONE] Full optimizer driver with dict config
       Make/files, Make/options
     testSphericity/                # FD gradient verification test app
-      testSphericity.C             # [Phase 2 - DONE] 11 tests (6 FD + 5 optimizer)
+      testSphericity.C             # [Robustness - DONE] 21 tests (6 FD + 5 optimizer + 4 constraint + 4 layer + 2 robustness)
       Make/files, Make/options
     libSphericity/                 # Core library
       Make/files, Make/options
@@ -90,8 +90,8 @@ meshOptimizer/
         faceGeometry.H/C           # [Phase 1 - DONE] Eq. 5-8, 10 + derivatives
         cellGeometry.H/C           # [Phase 1 - DONE] Eq. 4, 9 + derivatives
       optimizer/
-        lbfgsOptimizer.H/C         # [Phase 2 - DONE] L-BFGS two-loop recursion (Eq. 12-13)
-        wolfeLineSearch.H/C        # [Phase 2 - DONE] Wolfe conditions + volume safeguard
+        lbfgsOptimizer.H/C         # [Robustness - DONE] L-BFGS two-loop recursion + displacement clamping + dict config
+        wolfeLineSearch.H/C        # [Robustness - DONE] Wolfe conditions + volume/pyramid safeguard + maxAlpha
       constraints/
         constraintManager.H/C      # [Phase 3-4 - DONE] Point classification + dispatch + layer detection
       meshMotion/
@@ -161,23 +161,23 @@ FoamFile
 
 optimizer
 {
-    type            lbfgs;
-    maxIterations   200;
-    tolerance       1e-6;
-    memoryDepth     10;        // L-BFGS history pairs (reduce to 5 for >1M points)
+    maxIterations   200;           // Max L-BFGS iterations
+    tolerance       1e-6;          // Gradient norm convergence criterion
+    memoryDepth     10;            // L-BFGS history pairs (reduce to 5 for >1M points)
+    relaxation      0.5;           // Global under-relaxation factor (caps maxAlpha)
+    maxDisplacementFraction 0.2;   // Max displacement as fraction of cbrt(minCellVol)
 
     lineSearch
     {
-        c1              1e-4;  // Armijo sufficient decrease
-        c2              0.9;   // Curvature condition
-        maxStepLength   1.0;
-        maxLineSearchIter 20;
+        c1              1e-4;      // Armijo sufficient decrease
+        c2              0.9;       // Curvature condition
+        maxIter         20;        // Max line search iterations
     }
 }
 
 constraints
 {
-    featureAngle    30;        // Degrees; edges sharper than this are feature edges
+    featureAngle    30;            // Degrees; edges sharper than this are feature edges
     detectLayers    true;
     layerAspectRatioThreshold 4.0;
 
@@ -188,22 +188,9 @@ constraints
         walls   { type slide; }
     }
 }
-
-objective
-{
-    type            composite;
-    volumeDeviation
-    {
-        enabled     true;      // Active only for detected layer cells
-    }
-}
-
-reporting
-{
-    reportInterval  10;
-    writeIntermediate false;
-}
 ```
+
+All optimizer entries are optional with sensible defaults (maxIterations=100, tolerance=1e-6, memoryDepth=10, relaxation=1.0, maxDisplacementFraction=0.5, c1=1e-4, c2=0.9, maxIter=20). The `optimizer` sub-dictionary itself is optional; if absent, hard-coded defaults are used.
 
 ---
 
@@ -224,7 +211,9 @@ OPTIMIZATION LOOP:
     |-- If layers: blend with volume deviation gradient (Eq. 17)
     |-- Apply constraints (remove forbidden displacement components)
     |-- L-BFGS: compute search direction via two-loop recursion
+    |-- Compute maxAlpha from displacement clamping + relaxation
     |-- Wolfe line search: find step length (evaluate objective on scratch pointField)
+    |     |-- Reject steps with negative volumes or increased inverted pyramids
     |-- Update point positions
     |-- Project constrained points back to surfaces
     |-- fvMesh::movePoints (single call)
@@ -289,10 +278,11 @@ The 1008 skipped face centre entries are z-direction derivatives on this 2D mesh
 
 Implemented and verified:
 
-- **`wolfeLineSearch.H/C`**: Wolfe line search with volume safeguard
+- **`wolfeLineSearch.H/C`**: Wolfe line search with volume and pyramid safeguards
   - `evaluate(points, f, g)` -- computes `f = -meanSphericity` and converts paper gradient to minimization gradient: `g[k] = -paperGrad[k] * M_k / nCells`, applies direction mask
   - `allVolumesPositive(points)` -- checks all cell volumes > 0 using `cellGeometry::cellVolume`
-  - `search(x, d, f0, g0, fAlpha, gAlpha)` -- bracket-zoom Wolfe line search: initial alpha=1.0, rejects negative-volume steps, checks Armijo (`f <= f0 + c1*alpha*dg0`) and strong Wolfe (`|dgAlpha| <= c2*|dg0|`), bisects bracket, falls back to best Armijo step
+  - `countNegativePyramids(points)` -- counts faces with inverted pyramids using `face::centre`/`face::areaNormal` (safe for quality checks); accounts for owner/neighbour face orientation
+  - `search(x, d, f0, g0, fAlpha, gAlpha, maxAlpha)` -- bracket-zoom Wolfe line search: initial `alpha = min(1.0, maxAlpha)`, rejects steps with negative volumes or increased inverted pyramid count, checks Armijo (`f <= f0 + c1*alpha*dg0`) and strong Wolfe (`|dgAlpha| <= c2*|dg0|`), expansion capped by `maxAlpha`, bisects bracket, falls back to best Armijo step
   - `vDot(a, b)` -- static vectorField dot product (`sum(a[i] & b[i])`)
   - Stores `const polyMesh& mesh_`, `const compositeObjective& objective_` (changed from `sphericityObjective&` in Phase 4), `const vectorField& directionMask_` (no stored `pointCells_` -- demand-driven data)
 
@@ -301,18 +291,21 @@ Implemented and verified:
   - `applyMask(v)` -- zeroes empty-direction components via `cmptMultiply`
   - `pushHistory(s, y)` -- circular buffer; skips update if `y^T s <= SMALL` (preserves positive-definite Hessian approximation)
   - `twoLoopRecursion(g)` -- Nocedal Algorithm 7.4: first loop (newest-to-oldest) computes alpha, second loop (oldest-to-newest) computes beta, initial Hessian scaling `gamma = (s^T y)/(y^T y)`, returns `-H*g`
-  - `optimize()` -- main loop: evaluate initial f/g, iterate with convergence check (`|g| < tol`), compute L-BFGS direction (steepest descent fallback if not descent), Wolfe line search, update history, return optimized `pointField`
-  - Constructor initializer order: `mesh_`, `constraints_`, `objective_(mesh, buildLayerMask)`, `directionMask_(buildDirectionMask)`, `lineSearch_(mesh, objective_, directionMask_)` -- order matters for reference validity (updated in Phase 4: `constraints_` before `objective_` for layer mask extraction)
-  - Hard-coded defaults: maxIter=100, gradTol=1e-6, memoryDepth=10, c1=1e-4, c2=0.9
+  - `optimize()` -- main loop: evaluate initial f/g, iterate with convergence check (`|g| < tol`), compute L-BFGS direction (steepest descent fallback if not descent), compute `maxAlpha` from displacement clamping and relaxation, Wolfe line search with `maxAlpha`, update history, return optimized `pointField`
+  - `buildCharLength(mesh)` -- static; per-point characteristic length as `cbrt(min adjacent cell volume)`, used for displacement clamping
+  - Constructor initializer order: `mesh_`, `constraints_`, `objective_(mesh, buildLayerMask)`, `directionMask_(buildDirectionMask)`, `lineSearch_(mesh, objective_, directionMask_, c1, c2, maxLineSearchIter)` -- order matters for reference validity (updated in Phase 4: `constraints_` before `objective_` for layer mask extraction)
+  - Constructor parameters: `(mesh, maxIter=100, gradTol=1e-6, memoryDepth=10, constraints=nullptr, relaxation=1.0, maxDisplacementFraction=0.5, c1=1e-4, c2=0.9, maxLineSearchIter=20)` -- all configurable via dict
+  - Additional members: `relaxation_` (global under-relaxation), `maxDisplacementFraction_` (per-point displacement limit), `charLength_` (per-point `cbrt(minCellVol)`)
 
 - **`meshQualityReporter.H/C`**: Mesh quality statistics
   - `reportSphericity()` / `reportSphericity(points)` -- prints min/max/mean sphericity
   - `reportVolumes()` / `reportVolumes(points)` -- prints min/max volume, negative count
   - Accessor methods: `minSphericity()`, `maxSphericity()`, `minVolume()`, `negativeVolumeCount()` -- each with no-arg and pointField overloads
 
-- **`sphericityOptimizeMesh.C`**: Full optimizer application driver
+- **`sphericityOptimizeMesh.C`**: Full optimizer application driver with dict config
   - Creates `meshQualityReporter`, reports initial quality
-  - Creates `lbfgsOptimizer`, calls `optimize()`
+  - Reads optional `system/sphericityOptimizeDict`: extracts optimizer parameters (`maxIterations`, `tolerance`, `memoryDepth`, `relaxation`, `maxDisplacementFraction`) and line search parameters (`c1`, `c2`, `maxIter`) with sensible defaults
+  - Creates `lbfgsOptimizer` with all extracted parameters, calls `optimize()`
   - Calls `mesh.movePoints(optimizedPoints)` (single movePoints after optimization)
   - Increments time (`++runTime`), sets instance, writes optimized mesh to new time directory
   - Reports final quality
@@ -483,6 +476,66 @@ Implemented and verified:
 - No negative volumes throughout optimization
 - Wall-normal displacement: **~0** for all 18 layer points (verified < 1e-6)
 
+### Robustness Improvements -- COMPLETE
+
+Added safeguards to prevent the optimizer from overshooting and degrading standard mesh quality metrics.
+
+**Problem:** Without displacement limits, the optimizer could take aggressively large steps that improved sphericity but degraded non-orthogonality, skewness, and created inverted face pyramids. The intentionally-bad cavity mesh went from 1 inverted face to 7 after unconstrained optimization.
+
+**Three safeguards implemented:**
+
+1. **Pyramid check** (`wolfeLineSearch::countNegativePyramids`)
+   - Counts faces with inverted pyramids (where `(faceCentre - cellCentre) & areaNormal <= 0`)
+   - Accounts for owner/neighbour face orientation: boundary faces always owned, internal faces check `faceNeighbour` to determine sign
+   - Uses OpenFOAM's `face::centre()` and `face::areaNormal()` (safe for quality checks, not gradient computation)
+   - Line search counts initial bad pyramids, rejects any trial step that **increases** the count (allows mesh to start with existing inversions)
+
+2. **Displacement clamping** (`lbfgsOptimizer::buildCharLength` + per-iteration maxAlpha)
+   - Per-point characteristic length: `charLen[ptI] = cbrt(min volume of adjacent cells)`
+   - Before each line search, computes: `maxAlpha = min(relaxation, min_over_points(maxDisplacementFraction * charLen[k] / |d[k]|))`
+   - Ensures no single point moves more than `maxDisplacementFraction * cbrt(minCellVol)` per iteration
+   - Default `maxDisplacementFraction = 0.5`; for aggressive meshes, reduce to 0.1--0.3
+
+3. **Under-relaxation** (`relaxation_` parameter)
+   - Global multiplier that caps `maxAlpha`: `maxAlpha = min(relaxation, displacement_limit)`
+   - Default `relaxation = 1.0` (no effect); values < 1 provide additional conservatism
+   - Equivalent to scaling the entire search direction by at most `relaxation`
+
+4. **Dictionary configuration** (`system/sphericityOptimizeDict` → `optimizer` sub-dictionary)
+   - All optimizer and line search parameters now readable from dict with sensible defaults
+   - `sphericityOptimizeMesh.C` reads: `maxIterations`, `tolerance`, `memoryDepth`, `relaxation`, `maxDisplacementFraction`, `c1`, `c2`, `maxIter`
+   - Enables tuning without recompilation
+
+- **`testSphericity.C`**: Extended with 2 new tests (Tests 20-21)
+  - Test 20: Displacement clamping -- runs optimizer with `relaxation=0.3`, `maxDisplacementFraction=0.1` for 5 iterations; verifies displacement within bounds, all volumes positive, pyramid count not increased, sphericity maintained
+  - Test 21: Pyramid count validation -- verifies count on original mesh, verifies distortion (moving interior point by 0.5) increases count or creates negative volumes, verifies count is deterministic
+
+**Test results on cavity mesh (50 points, 16 cells):**
+
+| Test | Description | Result |
+|------|-------------|--------|
+| 1-6 | Phase 1 FD gradient verification | All pass (unchanged) |
+| 7-11 | Phase 2 optimizer/reporter tests | All pass (unchanged) |
+| 12-15 | Phase 3 constraint tests | All pass (unchanged) |
+| 16-19 | Phase 4 layer tests | All pass (unchanged) |
+| 20 | Displacement clamping verification | Pass: 4 checks passed |
+| 21 | Pyramid count validation | Pass: 3 checks passed |
+
+**Robustness optimization results on cavity mesh (with constraints, relaxation=0.5, maxDisplacementFraction=0.3):**
+
+| Metric | Before | After | Change |
+|--------|--------|-------|--------|
+| Max non-orthogonality | 103.1 | **77.0** | -25% |
+| Inverted face pyramids | 1 | **0** | Fixed |
+| Max skewness | 2.75 | **1.94** | -29% |
+| checkMesh result | Failed 2 checks | **Mesh OK** | All pass |
+| Mean sphericity | 0.652 | **0.669** | +2.5% |
+| Min sphericity | 0.470 | **0.509** | +8.3% |
+| Min volume | 3.55e-7 | **7.08e-7** | +2x |
+| Iterations | -- | **9** | Line search failure at iter 9 |
+
+The sphericity improvement is more modest than unconstrained (+2.5% vs +12.7%), but all standard mesh quality metrics improve or stay neutral. The optimizer no longer creates inverted faces or degrades non-orthogonality.
+
 ### Phase 5: Parallelism
 - `syncTools` calls in gradient computation
 - Global reductions in L-BFGS
@@ -524,7 +577,7 @@ Implemented and verified:
 
 11. **`face::areaNormal()` is safe for direction detection** (e.g., finding the empty-patch normal direction) but NOT for gradient computation. The restriction in note 2 applies only to gradient/derivative calculations.
 
-12. **Test case cleanup.** After running `sphericityOptimizeMesh`, the test case contains optimized mesh data. Before re-running tests: `rm -rf 0 1 && cp -r constant/polyMesh_intentionally_bad constant/polyMesh`.
+12. **Test case cleanup.** After running `sphericityOptimizeMesh`, the test case contains optimized mesh data. Before re-running tests: `rm -rf 0.005 && cp -r constant/polyMesh_intentionally_bad constant/polyMesh`. The optimizer writes to the `deltaT` time directory (default 0.005), not `0` or `1`.
 
 13. **`degToRad()` is not a scalar function in v2406.** It only exists for Field operations. Use `angle * constant::mathematical::pi / 180.0` with `#include "mathematicalConstants.H"`.
 
@@ -545,6 +598,16 @@ Implemented and verified:
 21. **Composite gradient is a regularizer, not a scalar objective.** The Wolfe line search scalar objective remains `-meanSphericity`. The compositeObjective blends volume deviation only into the gradient direction (Eq. 17). This prevents layer cells from moving in the wall-normal direction while still optimizing sphericity.
 
 22. **Layer detection threshold for testing.** The 2D cavity mesh has AR ≈ 0.63 for wall-adjacent cells (no actual layers). Use `layerAspectRatioThreshold = 0.0` to force layer detection for testing; `threshold = 4.0` correctly yields 0 layer cells.
+
+23. **Use `countNegativePyramids`, not `allPyramidsPositive`.** The intentionally-bad mesh starts with inverted pyramids. A boolean check would prevent any line search step from succeeding. Instead, count inversions and reject steps that increase the count.
+
+24. **`face::centre()` and `face::areaNormal()` are safe for pyramid quality checks.** The restriction on these functions (note 2) applies only to gradient/derivative computation. For checking pyramid orientation (quality metric, not optimization), OpenFOAM's decomposition is fine.
+
+25. **Pyramid sign for boundary faces.** Boundary faces are always owned by the adjacent cell, so the face normal points outward and no sign flip is needed. Only internal faces need the `faceNeighbour` check: if `faceNeighbour[fI] == cellI`, flip the sign.
+
+26. **Displacement clamping uses global min maxAlpha.** The `maxAlpha` passed to line search is the minimum across all points of `maxDisplacementFraction * charLen[k] / |d[k]|`, further capped by `relaxation`. This is conservative (one very small cell caps the entire step) but prevents any single cell from being distorted.
+
+27. **Test case cleanup after robustness optimizer.** The optimizer writes to `deltaT` time directory (e.g., `0.005`), not `0` or `1`. Before re-running: `rm -rf 0.005 && cp -r constant/polyMesh_intentionally_bad constant/polyMesh`.
 
 ---
 
