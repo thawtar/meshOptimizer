@@ -75,29 +75,29 @@ dF_obj/dP = dSph/dP * (1 - V_dev) - Sph * dV_dev/dP     [Eq. 17]
 meshOptimizer/
   src/
     sphericityOptimizeMesh/        # Main application (executable)
-      sphericityOptimizeMesh.C     # [Robustness - DONE] Full optimizer driver with dict config
+      sphericityOptimizeMesh.C     # [Phase 5 - DONE] Full optimizer driver with dict config + parallel
       Make/files, Make/options
     testSphericity/                # FD gradient verification test app
-      testSphericity.C             # [Robustness - DONE] 21 tests (6 FD + 5 optimizer + 4 constraint + 4 layer + 2 robustness)
+      testSphericity.C             # [Phase 5 - DONE] 24 tests (6 FD + 5 optimizer + 4 constraint + 4 layer + 2 robustness + 3 parallel)
       Make/files, Make/options
     libSphericity/                 # Core library
       Make/files, Make/options
       objective/
-        sphericityObjective.H/C    # [Phase 1 - DONE] Eq. 1-3
-        volumeDeviationObjective.H/C # [Phase 4 - DONE] Eq. 14-15
-        compositeObjective.H/C    # [Phase 4 - DONE] Eq. 16-17
+        sphericityObjective.H/C    # [Phase 5 - DONE] Eq. 1-3 + parallel gradient sync
+        volumeDeviationObjective.H/C # [Phase 5 - DONE] Eq. 14-15 + batch parallel methods
+        compositeObjective.H/C    # [Phase 5 - DONE] Eq. 16-17 + parallel avgSph/V_dev sync
       geometry/
         faceGeometry.H/C           # [Phase 1 - DONE] Eq. 5-8, 10 + derivatives
         cellGeometry.H/C           # [Phase 1 - DONE] Eq. 4, 9 + derivatives
       optimizer/
-        lbfgsOptimizer.H/C         # [Robustness - DONE] L-BFGS two-loop recursion + displacement clamping + dict config
-        wolfeLineSearch.H/C        # [Robustness - DONE] Wolfe conditions + volume/pyramid safeguard + maxAlpha
+        lbfgsOptimizer.H/C         # [Phase 5 - DONE] L-BFGS + pointWeight + parallel syncs
+        wolfeLineSearch.H/C        # [Phase 5 - DONE] Wolfe conditions + weighted vDot + global reduces
       constraints/
-        constraintManager.H/C      # [Phase 3-4 - DONE] Point classification + dispatch + layer detection
+        constraintManager.H/C      # [Phase 5 - DONE] Point classification + dispatch + layer detection + parallel sync
       meshMotion/
         sphericityMotionSolver.H/C # [Phase 6] OpenFOAM motionSolver integration
       quality/
-        meshQualityReporter.H/C    # [Phase 2 - DONE] Sphericity/volume statistics reporting
+        meshQualityReporter.H/C    # [Phase 5 - DONE] Sphericity/volume statistics + global reduces
   test_cases/
   Allwmake
   Allwclean
@@ -135,14 +135,17 @@ meshOptimizer/
 | Build system | `wmake`, `Make/files`, `Make/options` |
 | I/O | `IOdictionary` (reads `system/sphericityOptimizeDict`) |
 
-### Parallel Strategy
+### Parallel Strategy (Phase 5 -- IMPLEMENTED)
 
-- Each MPI rank computes gradients for local points
-- Processor-boundary points: partial contributions summed via `syncTools::syncPointList(plusEqOp<vector>)`
-- Cell count M per point also synced across processors for correct averaging
-- L-BFGS dot products (s^T y, y^T y) globally reduced via `Pstream::reduce`
-- Line search objective evaluated locally, reduced globally
-- Decision broadcast from master
+- Each MPI rank computes gradients for local points using accumulate-sync-divide pattern
+- Processor-boundary points: partial `gradSum` and `pointCellCount` summed via `syncTools::syncPointList(plusEqOp)`, then divided
+- Point weight `1/N` (N = ranks sharing point) prevents double-counting in L-BFGS dot products
+- L-BFGS dot products (s^T y, y^T y) use weighted `vDot` + `Foam::reduce(sumOp)`
+- Constraint types synced via `maxEqOp` (most restrictive wins), normals via `plusEqOp` + renormalize
+- Direction mask synced via `minEqOp<vector>` (zero propagates), char length via `minEqOp<scalar>`
+- Line search `maxAlpha` globally reduced via `minOp` (most conservative limit)
+- Volume/pyramid checks globally reduced (`returnReduceAnd`, `sumOp`)
+- All sync calls are no-ops in serial (zero overhead)
 
 ---
 
@@ -698,36 +701,107 @@ Implemented MPI parallel support using OpenFOAM's built-in `syncTools` and `Pstr
 
 **Core problem solved:** `mesh_.pointCells()` returns only LOCAL cells per rank, so processor boundary points got incomplete gradient sums and wrong M counts. Additionally, scalar reductions (dot products, mean sphericity, volume checks) were local-only.
 
-**Changes per file:**
+Implemented and verified:
 
-- **`constraintManager.C`**: Skip `processorPolyPatch` alongside `emptyPolyPatch` in point classification, wall detection, and surface search building. After local classification, sync `pointType_` (`maxEqOp`), `surfaceNormal_` (`plusEqOp` + renormalize), `edgeDirection_` (`plusEqOp` + renormalize). After layer detection, sync `layerNormal_` and reclassify INTERIOR→LAYER_CELL where remote contributions arrive.
+- **`constraintManager.C`**: Parallel-safe point classification and constraint sync
+  - Added `#include "processorPolyPatch.H"` and `#include "syncTools.H"`
+  - `classifyPoints()` -- skip `processorPolyPatch` in Step 1 (patch mode determination), prevents processor boundary points from being wrongly classified as `BOUNDARY_SLIDE`
+  - `classifyPoints()` Step 6 (new) -- three sync calls after local classification:
+    - `syncTools::syncPointList(mesh_, pointType_, maxEqOp<label>(), label(INTERIOR))` -- most restrictive type wins across ranks (FIXED > FEATURE_POINT > FEATURE_EDGE > BOUNDARY_SLIDE > INTERIOR)
+    - `syncTools::syncPointList(mesh_, surfaceNormal_, plusEqOp<vector>(), vector(Zero))` -- area-weighted sum of normals from all ranks, then renormalize per BOUNDARY_SLIDE point
+    - `syncTools::syncPointList(mesh_, edgeDirection_, plusEqOp<vector>(), vector(Zero))` -- sum edge directions from all ranks, then renormalize per FEATURE_EDGE point
+  - `detectLayerCells()` -- skip `processorPolyPatch` in wall face identification (Step 1). After Step 4 (local layer classification):
+    - `syncTools::syncPointList(mesh_, layerNormal_, plusEqOp<vector>(), vector(Zero))` -- propagate layer normals across ranks
+    - Reclassify `INTERIOR→LAYER_CELL` where remote rank contributed layer info (`mag(layerNormal_) > SMALL`)
+    - Renormalize ALL `LAYER_CELL` points (not just newly classified -- locally-classified points get normals doubled by additive sync)
+  - `buildSurfaceSearches()` -- skip `processorPolyPatch` to prevent triangulation of processor boundary faces
 
-- **`sphericityObjective.C`**: `meanSphericity()` uses global reduce for total and nCells. `gradient()` restructured to accumulate-sync-divide pattern: accumulate raw `gradSum` and `pointCellCount`, sync both via `syncTools::syncPointList(plusEqOp)`, then divide.
+- **`sphericityObjective.C`**: Globally-correct gradient via accumulate-sync-divide
+  - Added `#include "syncTools.H"` and `#include "PstreamReduceOps.H"`
+  - `meanSphericity(points)` -- global reduce: `Foam::reduce(total, sumOp<scalar>())` and `Foam::reduce(globalNCells, sumOp<label>())`, then divide by global cell count
+  - `gradient(points)` -- restructured to accumulate-sync-divide pattern (canonical OpenFOAM pattern, cf. `motionSmootherAlgoTemplates.C`):
+    - Local accumulation: each rank accumulates raw `gradSum` (no division by M) and `pointCellCount` for local cells
+    - Sync: `syncTools::syncPointList(mesh_, gradSum, plusEqOp<vector>(), vector(Zero))` and `syncTools::syncPointList(mesh_, pointCellCount, plusEqOp<label>(), label(0))`
+    - Global division: `grad[ptI] = gradSum[ptI] / max(scalar(pointCellCount[ptI]), SMALL)` using globally-correct M per point
 
-- **`volumeDeviationObjective.H/C`**: Added 2 batch methods (`allVolumeDeviations`, `allDVolumeDeviation_dPoint`) that accumulate per-point quantities, sync once, then compute. Minimizes sync passes for layer cell gradient.
+- **`volumeDeviationObjective.H/C`**: Two new batch parallel methods (existing per-point methods unchanged for serial FD tests)
+  - Added `#include "syncTools.H"` and `#include "PstreamReduceOps.H"`
+  - `allVolumeDeviations(points)` -- batch V_dev computation for all points:
+    - Accumulate 3 quantities per point: `sumVi` (sum of cell volumes), `sumVi2` (sum of squared volumes), `countM` (cell count)
+    - Three `syncTools::syncPointList(plusEqOp)` calls to sync all quantities
+    - Compute per-point: `Vbar = sumVi/M`, `V_dev = sumVi2/(M*Vbar^2) - 1`
+    - Math: `(1/M)*sum((Vi-Vbar)^2)/Vbar^2 = sum(Vi^2)/(M*Vbar^2) - 1`
+  - `allDVolumeDeviation_dPoint(points)` -- batch dV_dev/dP for all points:
+    - Accumulate 5 quantities per point: `sumVi`, `sumVi2`, `sumDVi` (sum of volume derivatives), `sumViDVi` (sum of Vi*dVi), `countM`
+    - Five `syncTools::syncPointList(plusEqOp)` calls
+    - Compute: `term1 = (2/(M*Vbar^2)) * (sumViDVi - Vbar*sumDVi)`, `term2 = (2*V_dev/Vbar) * (sumDVi/M)`, `result = term1 - term2`
+    - Math: `sum((Vi-Vbar)*dVi) = sum(Vi*dVi) - Vbar*sum(dVi)` — both are syncable raw sums
 
-- **`compositeObjective.C`**: `gradient()` accumulates `sphSum`/`sphCount` per layer point, syncs both, then uses batch V_dev functions for globally-correct composite gradient.
+- **`compositeObjective.C`**: Parallel-safe gradient blending for layer cells
+  - Added `#include "syncTools.H"` and `#include "PstreamReduceOps.H"`
+  - `gradient(points)` -- for layer cell composite gradient (Eq. 17):
+    - Accumulate `sphSum` and `sphCount` per point from local cells, then sync both via `syncTools::syncPointList(plusEqOp)`, then compute `avgSph = sphSum/sphCount`
+    - Call batch `vdevObj_.allVolumeDeviations(points)` and `vdevObj_.allDVolumeDeviation_dPoint(points)` (which have built-in sync)
+    - Apply Eq. 17: `grad[ptI] = grad[ptI] * (1 - vdev) - avgSph * dvdev`
 
-- **`wolfeLineSearch.H/C`**: Added `const scalarField& pointWeight_` member for weighted dot products (avoids double-counting shared processor boundary points). `vDot()` supports optional point weight + global reduce. `evaluate()` uses global nCells and global M. `allVolumesPositive()` uses `returnReduceAnd`. `countNegativePyramids()` uses global reduce.
+- **`wolfeLineSearch.H/C`**: Weighted dot products and global reductions
+  - Added `#include "syncTools.H"` and `#include "PstreamReduceOps.H"`
+  - New member: `const scalarField& pointWeight_` -- per-point weight for shared processor boundary points (weight = 1/N where N = number of ranks sharing point)
+  - Constructor extended with `const scalarField& pointWeight` parameter, stored as member
+  - `vDot(a, b, pointWeight)` -- updated static method: if `pointWeight.size() > 0`, computes `sum(weight[i] * (a[i] & b[i]))`, otherwise `sum(a[i] & b[i])`; always followed by `Foam::reduce(result, sumOp<scalar>())` for global sum
+  - `evaluate(points, f, g)` -- uses global nCells via `Foam::reduce(globalNCells, sumOp<label>())` and global M per point via `syncTools::syncPointList(mesh_, globalM, plusEqOp<label>(), label(0))`
+  - `allVolumesPositive(points)` -- uses `returnReduceAnd(localResult)` for global boolean AND
+  - `countNegativePyramids(points)` -- uses `Foam::reduce(count, sumOp<label>())` for global count
+  - `search()` -- all `vDot` calls pass `pointWeight_` for consistent weighted dot products in Wolfe conditions
 
-- **`lbfgsOptimizer.H/C`**: Added `scalarField pointWeight_` (1/N where N = ranks sharing point, built via `buildPointWeight`). All `vDot` calls pass `pointWeight_`. `maxAlpha` globally reduced via `minOp`. `buildDirectionMask` synced via `minEqOp<vector>`. `buildCharLength` synced via `minEqOp<scalar>`.
+- **`lbfgsOptimizer.H/C`**: Point weights, synced static helpers, global maxAlpha
+  - Added `#include "syncTools.H"` and `#include "PstreamReduceOps.H"`
+  - New member: `scalarField pointWeight_` -- declared between `directionMask_` and `lineSearch_`
+  - New static method `buildPointWeight(mesh)` -- sets all weights to 1.0, `syncTools::syncPointList(mesh, weight, plusEqOp<scalar>(), scalar(0))`, then inverts: `weight[ptI] = 1.0 / max(weight[ptI], SMALL)`. Shared points get weight `1/N`.
+  - Constructor: initializes `pointWeight_(buildPointWeight(mesh))`, passes to `wolfeLineSearch` constructor
+  - `buildDirectionMask(mesh)` -- added sync after local loop: `syncTools::syncPointList(mesh, mask, minEqOp<vector>(), vector(1, 1, 1))`. Component-wise min ensures zero propagates from any rank that sees an empty patch.
+  - `buildCharLength(mesh)` -- added sync after local loop: `syncTools::syncPointList(mesh, charLen, minEqOp<scalar>(), GREAT)`. Smallest cell volume governs displacement clamping for shared points.
+  - `pushHistory(s, y)` -- `vDot` calls pass `pointWeight_` for consistent s^T*y and y^T*y
+  - `twoLoopRecursion(g)` -- all `vDot` calls pass `pointWeight_` for consistent alpha/beta computation
+  - `optimize()` -- convergence check uses `sqrt(vDot(g, g, pointWeight_))` for globally-consistent gradient norm; `maxAlpha` reduced via `Foam::reduce(maxAlpha, minOp<scalar>())` (most conservative limit across all ranks)
 
-- **`meshQualityReporter.C`**: Added `Foam::reduce` calls to all report functions and accessors.
+- **`meshQualityReporter.C`**: Global reductions on all report functions and accessors
+  - Added `#include "PstreamReduceOps.H"`
+  - `reportSphericity(points)` -- `Foam::reduce` for `minSph` (minOp), `maxSph` (maxOp), `sumSph` (sumOp), `globalNCells` (sumOp)
+  - `reportVolumes(points)` -- `Foam::reduce` for `minVol` (minOp), `maxVol` (maxOp), `negCount` (sumOp)
+  - `minSphericity(points)` -- `Foam::reduce(result, minOp<scalar>())`
+  - `maxSphericity(points)` -- `Foam::reduce(result, maxOp<scalar>())`
+  - `minVolume(points)` -- `Foam::reduce(result, minOp<scalar>())`
+  - `negativeVolumeCount(points)` -- `Foam::reduce(count, sumOp<label>())`
 
-- **`sphericityOptimizeMesh.C`**: Cell count uses `returnReduce(mesh.nCells(), sumOp<label>())`.
+- **`sphericityOptimizeMesh.C`**: Global cell count
+  - Added `#include "PstreamReduceOps.H"`
+  - Cell count output uses `returnReduce(mesh.nCells(), sumOp<label>())`
 
-- **`testSphericity.C`**: Updated `wolfeLineSearch` constructor calls to include `pointWeight`. Added Tests 22-24 guarded by `Pstream::parRun()`.
+- **`testSphericity.C`**: Extended with 3 parallel tests (Tests 22-24)
+  - Added `#include "PstreamReduceOps.H"`
+  - Updated all 4 `wolfeLineSearch` constructor calls to include `buildPointWeight(mesh)` parameter
+  - Tests 22-24 guarded by `Pstream::parRun()` (skipped in serial with message)
+  - Test 22: Parallel gradient sync -- verifies `meanSphericity` identical on all ranks (via `maxOp`/`minOp` comparison), gradient has nonzero entries globally
+  - Test 23: Parallel optimization end-to-end -- runs optimizer in parallel, verifies sphericity improved, all volumes positive globally (`returnReduceAnd`), final mean sphericity consistent across ranks
+  - Test 24: Parallel vDot consistency -- builds `pointWeight` via `buildPointWeight`, calls `vDot(grad, grad, pw)`, verifies result identical on all ranks (via `maxOp`/`minOp` comparison) and positive
 
-**Test results:**
+- **`test_cases/cavity/system/decomposeParDict`**: 2 subdomains, `simple` method, `n (2 1 1)`
+
+**Test results on cavity mesh (50 points, 16 cells):**
 
 | Test | Description | Result |
 |------|-------------|--------|
-| 1-21 | All serial tests | All pass (unchanged) |
+| 1-6 | Phase 1 FD gradient verification | All pass (unchanged) |
+| 7-11 | Phase 2 optimizer/reporter tests | All pass (unchanged) |
+| 12-15 | Phase 3 constraint tests | All pass (unchanged) |
+| 16-19 | Phase 4 layer tests | All pass (unchanged) |
+| 20-21 | Robustness tests | All pass (unchanged) |
 | 22 | Parallel gradient sync | Pass: meanSphericity consistent across ranks, gradient nonzero |
-| 23 | Parallel optimization | Pass: sphericity improves, no neg volumes, consistent across ranks |
+| 23 | Parallel optimization e2e | Pass: sphericity improved, no neg volumes, consistent across ranks |
 | 24 | Parallel vDot consistency | Pass: same value on all ranks, positive |
 
-**Serial vs Parallel comparison (cavity mesh, 2 ranks):**
+**Serial vs Parallel comparison (cavity mesh, 2 ranks, fixed boundaries):**
 
 | Metric | Serial | Parallel | Match |
 |--------|--------|----------|-------|
@@ -740,15 +814,12 @@ Implemented MPI parallel support using OpenFOAM's built-in `syncTools` and `Pstr
 | checkMesh | Mesh OK | Mesh OK | Both pass |
 | Iterations | 56 | 49 | Minor difference (FP reduction order) |
 
-**Key implementation details:**
-
-- Point weight = `1/N` where N = number of ranks sharing the point. Built by: set all to 1.0, `syncPointList(plusEqOp)`, invert. Used in all `vDot` calls to avoid double-counting.
-- `maxEqOp<label>` for constraint type sync (most restrictive wins across processors).
-- `minEqOp<vector>` for direction mask sync (zero propagates from any rank — component-wise min).
-- `minEqOp<scalar>` for characteristic length sync (smallest cell volume governs displacement clamping).
-- Layer normal sync bug: after `plusEqOp`, ALL LAYER_CELL points must be renormalized (not just newly classified ones), since locally-classified points get their normals doubled by the sync.
-- FD gradient tests are serial-only (perturbation on one rank doesn't propagate to other ranks).
-- `reconstructPar` fails on optimizer output (no `pointProcAddressing`); use `mpirun checkMesh -parallel` instead.
+**Parallel strategy summary:**
+- **Three-tier approach**: (1) accumulate-sync-divide for point gradients, (2) batch computation with built-in sync for volume deviation, (3) weighted dot products with global reduce for L-BFGS
+- **Sync operators by data type**: `maxEqOp<label>` for constraint types (most restrictive wins), `plusEqOp` for accumulated sums (gradients, normals, cell counts), `minEqOp` for conservative limits (direction mask, char length, maxAlpha)
+- **Point weight = 1/N**: prevents double-counting shared processor boundary points in `vDot`. Built once in `lbfgsOptimizer` constructor, passed to `wolfeLineSearch`, used in all dot products.
+- **FD tests are serial-only**: perturbation on one rank doesn't propagate to other ranks, making FD approximation incorrect. Parallel tests verify consistency/convergence instead.
+- **`reconstructPar` fails on optimizer output**: no `pointProcAddressing` in optimized mesh time directory. Use `mpirun checkMesh -parallel` to verify parallel results.
 
 ### Phase 6: Mesh Motion Integration
 - `sphericityMotionSolver` extending OpenFOAM's `motionSolver`
