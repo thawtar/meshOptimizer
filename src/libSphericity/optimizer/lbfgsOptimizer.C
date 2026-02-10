@@ -16,6 +16,8 @@ License
 #include "constraintManager.H"
 #include "cellGeometry.H"
 #include "emptyPolyPatch.H"
+#include "syncTools.H"
+#include "PstreamReduceOps.H"
 
 namespace Foam
 {
@@ -40,7 +42,8 @@ lbfgsOptimizer::lbfgsOptimizer
     constraints_(constraints),
     objective_(mesh, buildLayerMask(mesh, constraints)),
     directionMask_(buildDirectionMask(mesh)),
-    lineSearch_(mesh, objective_, directionMask_, c1, c2, maxLineSearchIter),
+    pointWeight_(buildPointWeight(mesh)),
+    lineSearch_(mesh, objective_, directionMask_, pointWeight_, c1, c2, maxLineSearchIter),
     sHistory_(memoryDepth),
     yHistory_(memoryDepth),
     rho_(memoryDepth, 0),
@@ -73,8 +76,8 @@ void lbfgsOptimizer::pushHistory
     const vectorField& y
 )
 {
-    // Check curvature condition: y^T s > 0
-    const scalar yTs = wolfeLineSearch::vDot(y, s);
+    // Check curvature condition: y^T s > 0 (weighted for shared points)
+    const scalar yTs = wolfeLineSearch::vDot(y, s, pointWeight_);
     if (yTs <= SMALL)
     {
         // Skip update: Hessian approximation would be invalid
@@ -117,7 +120,7 @@ vectorField lbfgsOptimizer::twoLoopRecursion(const vectorField& g) const
     for (label j = historyCount_ - 1; j >= 0; --j)
     {
         const label idx = (historyStart_ + j) % memoryDepth_;
-        alpha[j] = rho_[idx] * wolfeLineSearch::vDot(sHistory_[idx], q);
+        alpha[j] = rho_[idx] * wolfeLineSearch::vDot(sHistory_[idx], q, pointWeight_);
 
         forAll(q, k)
         {
@@ -129,9 +132,9 @@ vectorField lbfgsOptimizer::twoLoopRecursion(const vectorField& g) const
     const label newestIdx =
         (historyStart_ + historyCount_ - 1) % memoryDepth_;
     const scalar yTy =
-        wolfeLineSearch::vDot(yHistory_[newestIdx], yHistory_[newestIdx]);
+        wolfeLineSearch::vDot(yHistory_[newestIdx], yHistory_[newestIdx], pointWeight_);
     const scalar sTy =
-        wolfeLineSearch::vDot(sHistory_[newestIdx], yHistory_[newestIdx]);
+        wolfeLineSearch::vDot(sHistory_[newestIdx], yHistory_[newestIdx], pointWeight_);
     const scalar gamma = sTy / max(yTy, SMALL);
 
     // r = gamma * q (scaled identity initial Hessian)
@@ -146,7 +149,7 @@ vectorField lbfgsOptimizer::twoLoopRecursion(const vectorField& g) const
     {
         const label idx = (historyStart_ + j) % memoryDepth_;
         const scalar beta =
-            rho_[idx] * wolfeLineSearch::vDot(yHistory_[idx], r);
+            rho_[idx] * wolfeLineSearch::vDot(yHistory_[idx], r, pointWeight_);
 
         forAll(r, k)
         {
@@ -191,8 +194,8 @@ pointField lbfgsOptimizer::optimize()
 
     for (label iter = 0; iter < maxIterations_; ++iter)
     {
-        // Check convergence: gradient norm
-        const scalar gNorm = Foam::sqrt(wolfeLineSearch::vDot(g, g));
+        // Check convergence: gradient norm (weighted for shared points)
+        const scalar gNorm = Foam::sqrt(wolfeLineSearch::vDot(g, g, pointWeight_));
 
         if (gNorm < gradientTolerance_)
         {
@@ -211,8 +214,8 @@ pointField lbfgsOptimizer::optimize()
             constraints_->projectDirection(d);
         }
 
-        // Verify descent direction
-        const scalar dg = wolfeLineSearch::vDot(g, d);
+        // Verify descent direction (weighted for shared points)
+        const scalar dg = wolfeLineSearch::vDot(g, d, pointWeight_);
         if (dg >= 0)
         {
             // L-BFGS direction not descent: reset to steepest descent
@@ -228,7 +231,7 @@ pointField lbfgsOptimizer::optimize()
             historyStart_ = 0;
         }
 
-        // Compute max safe alpha from displacement clamping
+        // Compute max safe alpha from displacement clamping (global min)
         scalar maxAlpha = relaxation_;
         forAll(d, k)
         {
@@ -240,6 +243,7 @@ pointField lbfgsOptimizer::optimize()
                 maxAlpha = min(maxAlpha, limit);
             }
         }
+        Foam::reduce(maxAlpha, minOp<scalar>());
 
         // Line search
         scalar fNew;
@@ -295,7 +299,7 @@ pointField lbfgsOptimizer::optimize()
         if (iter % 10 == 0 || iter < 5)
         {
             const scalar gNormNew =
-                Foam::sqrt(wolfeLineSearch::vDot(g, g));
+                Foam::sqrt(wolfeLineSearch::vDot(g, g, pointWeight_));
             Info<< "  Iter " << iter << ": f = " << f
                 << "  mean_sph = " << -f
                 << "  |g| = " << gNormNew
@@ -352,6 +356,12 @@ vectorField lbfgsOptimizer::buildDirectionMask(const polyMesh& mesh)
         }
     }
 
+    // Sync: zero propagates from any rank (component-wise min)
+    syncTools::syncPointList
+    (
+        mesh, mask, minEqOp<vector>(), vector(1, 1, 1)
+    );
+
     return mask;
 }
 
@@ -405,7 +415,34 @@ scalarField lbfgsOptimizer::buildCharLength(const polyMesh& mesh)
         }
     }
 
+    // Sync: smallest char length wins for shared points
+    syncTools::syncPointList
+    (
+        mesh, charLen, minEqOp<scalar>(), GREAT
+    );
+
     return charLen;
+}
+
+
+scalarField lbfgsOptimizer::buildPointWeight(const polyMesh& mesh)
+{
+    const label nPoints = mesh.nPoints();
+    scalarField weight(nPoints, 1.0);
+
+    // Sum 1.0 per rank that owns the point: shared points get N > 1
+    syncTools::syncPointList
+    (
+        mesh, weight, plusEqOp<scalar>(), scalar(0)
+    );
+
+    // Invert: weight = 1/N
+    forAll(weight, ptI)
+    {
+        weight[ptI] = 1.0 / max(weight[ptI], SMALL);
+    }
+
+    return weight;
 }
 
 }

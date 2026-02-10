@@ -47,6 +47,7 @@ class lbfgsOptimizer
     const constraintManager* constraints_;
     compositeObjective objective_;
     vectorField directionMask_;
+    scalarField pointWeight_;
     wolfeLineSearch lineSearch_;
 
     // L-BFGS circular buffer
@@ -114,6 +115,11 @@ public:
 
     // Build per-point characteristic length (cbrt of min adjacent cell volume)
     static scalarField buildCharLength(const polyMesh& mesh);
+
+    // Build per-point weight for shared processor boundary points
+    // Weight = 1/N where N = number of ranks sharing the point
+    // Used to avoid double-counting in dot products
+    static scalarField buildPointWeight(const polyMesh& mesh);
 };
 
 }

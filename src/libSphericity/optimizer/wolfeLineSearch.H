@@ -36,6 +36,7 @@ class wolfeLineSearch
     const polyMesh& mesh_;
     const compositeObjective& objective_;
     const vectorField& directionMask_;
+    const scalarField& pointWeight_;
 
     scalar c1_;
     scalar c2_;
@@ -48,6 +49,7 @@ public:
         const polyMesh& mesh,
         const compositeObjective& objective,
         const vectorField& directionMask,
+        const scalarField& pointWeight,
         scalar c1 = 1e-4,
         scalar c2 = 0.9,
         label maxIter = 20
@@ -86,7 +88,14 @@ public:
     ) const;
 
     // Dot product of two vectorFields (sum of component-wise dot products)
-    static scalar vDot(const vectorField& a, const vectorField& b);
+    // With pointWeight: result = sum(weight[i] * (a[i] & b[i])), globally reduced
+    // Without weight: all points weighted equally, globally reduced
+    static scalar vDot
+    (
+        const vectorField& a,
+        const vectorField& b,
+        const scalarField& pointWeight = scalarField()
+    );
 };
 
 }

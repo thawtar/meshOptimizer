@@ -13,6 +13,8 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "compositeObjective.H"
+#include "syncTools.H"
+#include "PstreamReduceOps.H"
 
 namespace Foam
 {
@@ -81,31 +83,49 @@ vectorField compositeObjective::gradient(const UList<point>& points) const
 
     // For layer points, apply composite formula (Eq. 17):
     //   dF_obj/dP = dSph/dP * (1 - V_dev) - avgSph * dV_dev/dP
+
+    // Compute per-point average sphericity: accumulate, sync, divide
+    const label nPoints = mesh_.nPoints();
     const labelListList& pointCells = mesh_.pointCells();
 
-    forAll(grad, ptI)
+    scalarField sphSum(nPoints, 0);
+    labelList sphCount(nPoints, 0);
+
+    forAll(isLayerPoint_, ptI)
     {
         if (!isLayerPoint_[ptI]) continue;
 
         const labelList& pc = pointCells[ptI];
-        const label M = pc.size();
-        if (M == 0) continue;
-
-        // Average sphericity of cells around this point
-        scalar avgSph = 0;
-        for (label ci = 0; ci < M; ++ci)
+        for (label ci = 0; ci < pc.size(); ++ci)
         {
-            avgSph += sphObj_.cellSphericity(pc[ci], points);
+            sphSum[ptI] += sphObj_.cellSphericity(pc[ci], points);
         }
-        avgSph /= scalar(M);
+        sphCount[ptI] = pc.size();
+    }
 
-        // Volume deviation and its gradient
-        const scalar vdev = vdevObj_.volumeDeviation(ptI, points);
-        const vector dvdev =
-            vdevObj_.dVolumeDeviation_dPoint(ptI, points);
+    syncTools::syncPointList
+    (
+        mesh_, sphSum, plusEqOp<scalar>(), scalar(0)
+    );
+    syncTools::syncPointList
+    (
+        mesh_, sphCount, plusEqOp<label>(), label(0)
+    );
+
+    // Batch volume deviation and gradient (already parallel-safe)
+    const scalarField allVdev = vdevObj_.allVolumeDeviations(points);
+    const vectorField allDvdev = vdevObj_.allDVolumeDeviation_dPoint(points);
+
+    forAll(grad, ptI)
+    {
+        if (!isLayerPoint_[ptI]) continue;
+        if (sphCount[ptI] == 0) continue;
+
+        const scalar avgSph = sphSum[ptI] / scalar(sphCount[ptI]);
 
         // Eq. 17: grad[ptI] already contains G_P = (1/M)*sum(dSph_n/dP)
-        grad[ptI] = grad[ptI] * (1.0 - vdev) - avgSph * dvdev;
+        grad[ptI] =
+            grad[ptI] * (1.0 - allVdev[ptI]) - avgSph * allDvdev[ptI];
     }
 
     return grad;

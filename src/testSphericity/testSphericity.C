@@ -24,6 +24,11 @@ Description
     Phase 4 tests (16-19): Volume deviation gradient, composite gradient,
     layer detection, and layer-constrained optimization.
 
+    Robustness tests (20-21): Displacement clamping and pyramid check.
+
+    Phase 5 tests (22-24): Parallel gradient sync, parallel optimization,
+    parallel vDot consistency. Only run with -parallel flag.
+
 \*---------------------------------------------------------------------------*/
 
 #include "fvCFD.H"
@@ -36,6 +41,7 @@ Description
 #include "constraintManager.H"
 #include "volumeDeviationObjective.H"
 #include "compositeObjective.H"
+#include "PstreamReduceOps.H"
 
 using namespace Foam;
 
@@ -537,7 +543,8 @@ int main(int argc, char *argv[])
     {
         const vectorField mask = lbfgsOptimizer::buildDirectionMask(mesh);
         compositeObjective objective(mesh);
-        wolfeLineSearch lineSearch(mesh, objective, mask);
+        const scalarField pw = lbfgsOptimizer::buildPointWeight(mesh);
+        wolfeLineSearch lineSearch(mesh, objective, mask, pw);
 
         TestStats stats;
 
@@ -595,7 +602,8 @@ int main(int argc, char *argv[])
     {
         const vectorField mask = lbfgsOptimizer::buildDirectionMask(mesh);
         compositeObjective objective(mesh);
-        wolfeLineSearch lineSearch(mesh, objective, mask);
+        const scalarField pw = lbfgsOptimizer::buildPointWeight(mesh);
+        wolfeLineSearch lineSearch(mesh, objective, mask, pw);
 
         TestStats stats;
 
@@ -2006,7 +2014,8 @@ int main(int argc, char *argv[])
             const vectorField mask =
                 lbfgsOptimizer::buildDirectionMask(mesh);
             compositeObjective objective(mesh);
-            wolfeLineSearch ls(mesh, objective, mask);
+            const scalarField pw = lbfgsOptimizer::buildPointWeight(mesh);
+            wolfeLineSearch ls(mesh, objective, mask, pw);
             const label initialPyr =
                 ls.countNegativePyramids(origPoints);
             const label finalPyr =
@@ -2052,7 +2061,8 @@ int main(int argc, char *argv[])
 
         const vectorField mask = lbfgsOptimizer::buildDirectionMask(mesh);
         compositeObjective objective(mesh);
-        wolfeLineSearch ls(mesh, objective, mask);
+        const scalarField pw = lbfgsOptimizer::buildPointWeight(mesh);
+        wolfeLineSearch ls(mesh, objective, mask, pw);
 
         // Count initial bad pyramids (intentionally-bad mesh may have some)
         const label initialBadPyr = ls.countNegativePyramids(origPoints);
@@ -2121,6 +2131,207 @@ int main(int argc, char *argv[])
 
         Info<< "Pyramid check: " << stats.nPass << " passed, "
             << stats.nFail << " failed" << endl;
+    }
+
+
+    // ===================================================================
+    // Phase 5 Tests: Parallel (only run if -parallel)
+    // ===================================================================
+
+    if (Pstream::parRun())
+    {
+        // --- Test 22: Parallel gradient sync ---
+        // Verify meanSphericity is identical on all ranks and gradient
+        // is globally consistent
+        Info<< "\n=== Test 22: Parallel Gradient Sync ===" << endl;
+        {
+            TestStats stats;
+
+            sphericityObjective objective(mesh);
+            const scalar localMeanSph = objective.meanSphericity();
+
+            // meanSphericity already globally reduced; all ranks should agree
+            scalar maxMeanSph = localMeanSph;
+            scalar minMeanSph = localMeanSph;
+            Foam::reduce(maxMeanSph, maxOp<scalar>());
+            Foam::reduce(minMeanSph, minOp<scalar>());
+
+            if (mag(maxMeanSph - minMeanSph) < 1e-10)
+            {
+                stats.nPass++;
+                Info<< "  Mean sphericity consistent across ranks: "
+                    << localMeanSph << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: mean sphericity differs: min="
+                    << minMeanSph << " max=" << maxMeanSph << endl;
+            }
+
+            // Gradient should be nonzero for points with cells
+            const vectorField grad = objective.gradient();
+            label localNonZero = 0;
+            for (label ptI = 0; ptI < nPoints; ++ptI)
+            {
+                if (mag(grad[ptI]) > SMALL)
+                {
+                    localNonZero++;
+                }
+            }
+            label globalNonZero = localNonZero;
+            Foam::reduce(globalNonZero, sumOp<label>());
+
+            if (globalNonZero > 0)
+            {
+                stats.nPass++;
+                Info<< "  Nonzero gradient points (sum across ranks): "
+                    << globalNonZero << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: all gradients zero" << endl;
+            }
+
+            Info<< "Parallel gradient sync: " << stats.nPass << " passed, "
+                << stats.nFail << " failed" << endl;
+        }
+
+
+        // --- Test 23: Parallel optimization end-to-end ---
+        // Run optimizer in parallel, verify improvement and consistency
+        Info<< "\n=== Test 23: Parallel Optimization ===" << endl;
+        {
+            TestStats stats;
+
+            sphericityObjective objective(mesh);
+            const scalar initialMeanSph = objective.meanSphericity();
+            Info<< "  Initial mean sphericity: " << initialMeanSph << endl;
+
+            // Run optimizer (all sync is internal)
+            lbfgsOptimizer optimizer(mesh, 50, 1e-6, 5);
+            pointField optPoints = optimizer.optimize();
+
+            const scalar finalMeanSph = objective.meanSphericity(optPoints);
+            Info<< "  Final mean sphericity: " << finalMeanSph << endl;
+
+            // Sphericity should improve
+            if (finalMeanSph > initialMeanSph + SMALL)
+            {
+                stats.nPass++;
+                Info<< "  Sphericity improved: +"
+                    << (finalMeanSph - initialMeanSph) << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: sphericity did not improve" << endl;
+            }
+
+            // No negative volumes (checked across all ranks)
+            bool allPositive = true;
+            for (label cellI = 0; cellI < mesh.nCells(); ++cellI)
+            {
+                const scalar V = cellGeometry::cellVolume
+                (
+                    optPoints, cells[cellI], faces, faceOwner, cellI
+                );
+                if (V <= 0)
+                {
+                    allPositive = false;
+                }
+            }
+            if (returnReduceAnd(allPositive))
+            {
+                stats.nPass++;
+                Info<< "  All volumes positive (global)" << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: negative volumes found" << endl;
+            }
+
+            // Final mean sphericity consistent across ranks
+            scalar maxFinal = finalMeanSph;
+            scalar minFinal = finalMeanSph;
+            Foam::reduce(maxFinal, maxOp<scalar>());
+            Foam::reduce(minFinal, minOp<scalar>());
+
+            if (mag(maxFinal - minFinal) < 1e-10)
+            {
+                stats.nPass++;
+                Info<< "  Mean sphericity consistent across ranks" << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: inconsistent mean sphericity: "
+                    << minFinal << " vs " << maxFinal << endl;
+            }
+
+            Info<< "Parallel optimization: " << stats.nPass << " passed, "
+                << stats.nFail << " failed" << endl;
+        }
+
+
+        // --- Test 24: Parallel vDot consistency ---
+        // Verify vDot returns same value on all ranks
+        Info<< "\n=== Test 24: Parallel vDot Consistency ===" << endl;
+        {
+            TestStats stats;
+
+            // Use the gradient as a test vector
+            sphericityObjective objective(mesh);
+            const vectorField grad = objective.gradient();
+
+            // Build point weight
+            const scalarField pw =
+                lbfgsOptimizer::buildPointWeight(mesh);
+
+            // Weighted vDot (should be globally reduced, same on all ranks)
+            const scalar dotResult =
+                wolfeLineSearch::vDot(grad, grad, pw);
+
+            scalar maxDot = dotResult;
+            scalar minDot = dotResult;
+            Foam::reduce(maxDot, maxOp<scalar>());
+            Foam::reduce(minDot, minOp<scalar>());
+
+            if (mag(maxDot - minDot) < 1e-10)
+            {
+                stats.nPass++;
+                Info<< "  vDot consistent across ranks: "
+                    << dotResult << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: vDot differs: min="
+                    << minDot << " max=" << maxDot << endl;
+            }
+
+            // Result should be positive (gradient is nonzero)
+            if (dotResult > SMALL)
+            {
+                stats.nPass++;
+                Info<< "  vDot positive: " << dotResult << endl;
+            }
+            else
+            {
+                stats.nFail++;
+                Info<< "  FAIL: vDot not positive: " << dotResult << endl;
+            }
+
+            Info<< "Parallel vDot: " << stats.nPass << " passed, "
+                << stats.nFail << " failed" << endl;
+        }
+    }
+    else
+    {
+        Info<< "\n(Parallel tests 22-24 skipped -- not running in parallel)"
+            << endl;
     }
 
 

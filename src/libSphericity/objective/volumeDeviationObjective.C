@@ -14,6 +14,8 @@ License
 
 #include "volumeDeviationObjective.H"
 #include "cellGeometry.H"
+#include "syncTools.H"
+#include "PstreamReduceOps.H"
 
 namespace Foam
 {
@@ -148,6 +150,142 @@ vector volumeDeviationObjective::dVolumeDeviation_dPoint
     const vector term2 = (2.0 * vdev / Vbar) * dVbar;
 
     return term1 - term2;
+}
+
+
+scalarField volumeDeviationObjective::allVolumeDeviations
+(
+    const UList<point>& points
+) const
+{
+    // Batch V_dev: accumulate sumVi, sumVi2, countM per point, sync, compute
+    // V_dev = sumVi2/(M*Vbar^2) - 1  where Vbar = sumVi/M
+
+    const label nPoints = mesh_.nPoints();
+    const labelListList& pointCells = mesh_.pointCells();
+    const faceList& faces = mesh_.faces();
+    const cellList& cells = mesh_.cells();
+    const labelList& faceOwner = mesh_.faceOwner();
+
+    scalarField sumVi(nPoints, 0);
+    scalarField sumVi2(nPoints, 0);
+    labelList countM(nPoints, 0);
+
+    for (label ptI = 0; ptI < nPoints; ++ptI)
+    {
+        const labelList& pc = pointCells[ptI];
+        for (const label cellI : pc)
+        {
+            const scalar V = cellGeometry::cellVolume
+            (
+                points, cells[cellI], faces, faceOwner, cellI
+            );
+            sumVi[ptI] += V;
+            sumVi2[ptI] += V * V;
+        }
+        countM[ptI] = pc.size();
+    }
+
+    syncTools::syncPointList(mesh_, sumVi, plusEqOp<scalar>(), scalar(0));
+    syncTools::syncPointList(mesh_, sumVi2, plusEqOp<scalar>(), scalar(0));
+    syncTools::syncPointList(mesh_, countM, plusEqOp<label>(), label(0));
+
+    scalarField result(nPoints, 0);
+    for (label ptI = 0; ptI < nPoints; ++ptI)
+    {
+        const label M = countM[ptI];
+        if (M == 0) continue;
+
+        const scalar Vbar = sumVi[ptI] / scalar(M);
+        if (Vbar <= SMALL) continue;
+
+        const scalar Vbar2 = Vbar * Vbar;
+        result[ptI] = sumVi2[ptI] / (scalar(M) * Vbar2) - 1.0;
+    }
+
+    return result;
+}
+
+
+vectorField volumeDeviationObjective::allDVolumeDeviation_dPoint
+(
+    const UList<point>& points
+) const
+{
+    // Batch dV_dev/dP: accumulate 5 quantities per point, sync, compute
+    // term1 = (2/(M*Vbar^2)) * (sumViDVi - Vbar*sumDVi)
+    // term2 = (2*V_dev/Vbar) * (sumDVi/M)
+    // result = term1 - term2
+
+    const label nPoints = mesh_.nPoints();
+    const labelListList& pointCells = mesh_.pointCells();
+    const faceList& faces = mesh_.faces();
+    const cellList& cells = mesh_.cells();
+    const labelList& faceOwner = mesh_.faceOwner();
+
+    scalarField sumVi(nPoints, 0);
+    scalarField sumVi2(nPoints, 0);
+    vectorField sumDVi(nPoints, vector(Zero));
+    vectorField sumViDVi(nPoints, vector(Zero));
+    labelList countM(nPoints, 0);
+
+    for (label ptI = 0; ptI < nPoints; ++ptI)
+    {
+        const labelList& pc = pointCells[ptI];
+        for (const label cellI : pc)
+        {
+            const scalar V = cellGeometry::cellVolume
+            (
+                points, cells[cellI], faces, faceOwner, cellI
+            );
+            const vector dV = cellGeometry::dCellVolume_dPoint
+            (
+                points, cells[cellI], faces, faceOwner, cellI, ptI
+            );
+
+            sumVi[ptI] += V;
+            sumVi2[ptI] += V * V;
+            sumDVi[ptI] += dV;
+            sumViDVi[ptI] += V * dV;
+        }
+        countM[ptI] = pc.size();
+    }
+
+    syncTools::syncPointList(mesh_, sumVi, plusEqOp<scalar>(), scalar(0));
+    syncTools::syncPointList(mesh_, sumVi2, plusEqOp<scalar>(), scalar(0));
+    syncTools::syncPointList(mesh_, sumDVi, plusEqOp<vector>(), vector(Zero));
+    syncTools::syncPointList(mesh_, sumViDVi, plusEqOp<vector>(), vector(Zero));
+    syncTools::syncPointList(mesh_, countM, plusEqOp<label>(), label(0));
+
+    vectorField result(nPoints, vector(Zero));
+    for (label ptI = 0; ptI < nPoints; ++ptI)
+    {
+        const label M = countM[ptI];
+        if (M == 0) continue;
+
+        const scalar Vbar = sumVi[ptI] / scalar(M);
+        if (Vbar <= SMALL) continue;
+
+        const scalar Vbar2 = Vbar * Vbar;
+
+        // V_dev = sumVi2/(M*Vbar^2) - 1
+        const scalar vdev = sumVi2[ptI] / (scalar(M) * Vbar2) - 1.0;
+
+        // dVbar/dP = sumDVi/M
+        const vector dVbar = sumDVi[ptI] / scalar(M);
+
+        // term1 = (2/(M*Vbar^2)) * (sumViDVi - Vbar*sumDVi)
+        const vector term1 =
+            (2.0 / (scalar(M) * Vbar2))
+          * (sumViDVi[ptI] - Vbar * sumDVi[ptI]);
+
+        // term2 = (2*V_dev/Vbar) * dVbar
+        const vector term2 = (2.0 * vdev / Vbar) * dVbar;
+
+        result[ptI] = term1 - term2;
+    }
+
+    return result;
 }
 
 }

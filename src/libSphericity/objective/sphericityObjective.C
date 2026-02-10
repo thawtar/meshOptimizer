@@ -15,6 +15,8 @@ License
 #include "sphericityObjective.H"
 #include "cellGeometry.H"
 #include "mathematicalConstants.H"
+#include "syncTools.H"
+#include "PstreamReduceOps.H"
 
 namespace Foam
 {
@@ -79,7 +81,11 @@ scalar sphericityObjective::meanSphericity(const UList<point>& points) const
         total += cellSphericity(cellI, points);
     }
 
-    return total / max(scalar(nCells), SMALL);
+    Foam::reduce(total, sumOp<scalar>());
+    label globalNCells = nCells;
+    Foam::reduce(globalNCells, sumOp<label>());
+
+    return total / max(scalar(globalNCells), SMALL);
 }
 
 
@@ -148,29 +154,43 @@ vectorField sphericityObjective::gradient() const
 vectorField sphericityObjective::gradient(const UList<point>& points) const
 {
     // Eq. 2: G_P = (1/M) * sum(dSph_n / dP) for all cells around point P
+    // Parallel: accumulate raw sums, sync, then divide by global M
 
     const label nPoints = mesh_.nPoints();
-    vectorField grad(nPoints, vector(Zero));
+    vectorField gradSum(nPoints, vector(Zero));
+    labelList pointCellCount(nPoints, 0);
 
     const labelListList& pointCells = mesh_.pointCells();
 
     for (label ptI = 0; ptI < nPoints; ++ptI)
     {
         const labelList& pc = pointCells[ptI];
-        const label M = pc.size();
 
-        if (M == 0)
+        for (label ci = 0; ci < pc.size(); ++ci)
         {
-            continue;
+            gradSum[ptI] += dSphericity_dPoint(pc[ci], ptI, points);
         }
+        pointCellCount[ptI] = pc.size();
+    }
 
-        vector sum(Zero);
-        for (label ci = 0; ci < M; ++ci)
+    // Sync partial sums across processor boundaries
+    syncTools::syncPointList
+    (
+        mesh_, gradSum, plusEqOp<vector>(), vector(Zero)
+    );
+    syncTools::syncPointList
+    (
+        mesh_, pointCellCount, plusEqOp<label>(), label(0)
+    );
+
+    // Divide by global M
+    vectorField grad(nPoints, vector(Zero));
+    for (label ptI = 0; ptI < nPoints; ++ptI)
+    {
+        if (pointCellCount[ptI] > 0)
         {
-            sum += dSphericity_dPoint(pc[ci], ptI, points);
+            grad[ptI] = gradSum[ptI] / scalar(pointCellCount[ptI]);
         }
-
-        grad[ptI] = sum / scalar(M);
     }
 
     return grad;

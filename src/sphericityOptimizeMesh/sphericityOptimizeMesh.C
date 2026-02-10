@@ -23,6 +23,7 @@ Description
 #include "lbfgsOptimizer.H"
 #include "constraintManager.H"
 #include "meshQualityReporter.H"
+#include "PstreamReduceOps.H"
 
 using namespace Foam;
 
@@ -37,7 +38,8 @@ int main(int argc, char *argv[])
     meshQualityReporter reporter(mesh);
 
     Info<< "\n=== Initial Mesh Quality ===" << endl;
-    Info<< "Number of cells: " << mesh.nCells() << endl;
+    Info<< "Number of cells: "
+        << returnReduce(mesh.nCells(), sumOp<label>()) << endl;
     Info<< "Number of points: " << mesh.nPoints() << endl;
     reporter.reportSphericity();
     reporter.reportVolumes();

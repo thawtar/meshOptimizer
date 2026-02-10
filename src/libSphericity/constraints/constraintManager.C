@@ -15,9 +15,11 @@ License
 #include "constraintManager.H"
 #include "cellGeometry.H"
 #include "emptyPolyPatch.H"
+#include "processorPolyPatch.H"
 #include "labelledTri.H"
 #include "pointIndexHit.H"
 #include "mathematicalConstants.H"
+#include "syncTools.H"
 
 namespace Foam
 {
@@ -77,6 +79,12 @@ void constraintManager::classifyPoints(const dictionary& dict)
     forAll(bm, patchI)
     {
         if (isA<emptyPolyPatch>(bm[patchI]))
+        {
+            patchMode[patchI] = -1;
+            continue;
+        }
+
+        if (isA<processorPolyPatch>(bm[patchI]))
         {
             patchMode[patchI] = -1;
             continue;
@@ -281,6 +289,44 @@ void constraintManager::classifyPoints(const dictionary& dict)
             surfaceNormal_[ptI] = normalSum / magN;
         }
     }
+
+    // ------------------------------------------------------------------
+    // Step 6: Sync across processors
+    //   Point types: most restrictive wins (maxEqOp)
+    //   Surface normals: area-weighted sum + renormalize
+    //   Edge directions: sum + renormalize
+    // ------------------------------------------------------------------
+
+    syncTools::syncPointList
+    (
+        mesh_, pointType_, maxEqOp<label>(), label(INTERIOR)
+    );
+
+    syncTools::syncPointList
+    (
+        mesh_, surfaceNormal_, plusEqOp<vector>(), vector(Zero)
+    );
+    forAll(surfaceNormal_, ptI)
+    {
+        if (pointType_[ptI] == BOUNDARY_SLIDE)
+        {
+            const scalar magN = mag(surfaceNormal_[ptI]);
+            if (magN > SMALL) surfaceNormal_[ptI] /= magN;
+        }
+    }
+
+    syncTools::syncPointList
+    (
+        mesh_, edgeDirection_, plusEqOp<vector>(), vector(Zero)
+    );
+    forAll(edgeDirection_, ptI)
+    {
+        if (pointType_[ptI] == FEATURE_EDGE)
+        {
+            const scalar magE = mag(edgeDirection_[ptI]);
+            if (magE > SMALL) edgeDirection_[ptI] /= magE;
+        }
+    }
 }
 
 
@@ -307,6 +353,7 @@ void constraintManager::detectLayerCells(const dictionary& dict)
     forAll(bm, patchI)
     {
         if (isA<emptyPolyPatch>(bm[patchI])) continue;
+        if (isA<processorPolyPatch>(bm[patchI])) continue;
 
         const polyPatch& pp = bm[patchI];
         const labelList& meshPts = pp.meshPoints();
@@ -447,6 +494,29 @@ void constraintManager::detectLayerCells(const dictionary& dict)
             }
         }
     }
+
+    // Sync layer normals across processors, then reclassify
+    // INTERIOR→LAYER_CELL where remote ranks contributed layer info,
+    // and re-normalize all LAYER_CELL normals (shared points get summed)
+    syncTools::syncPointList
+    (
+        mesh_, layerNormal_, plusEqOp<vector>(), vector(Zero)
+    );
+    forAll(pointType_, ptI)
+    {
+        if (pointType_[ptI] == INTERIOR && mag(layerNormal_[ptI]) > SMALL)
+        {
+            pointType_[ptI] = LAYER_CELL;
+        }
+        if (pointType_[ptI] == LAYER_CELL)
+        {
+            const scalar magN = mag(layerNormal_[ptI]);
+            if (magN > SMALL)
+            {
+                layerNormal_[ptI] /= magN;
+            }
+        }
+    }
 }
 
 
@@ -460,6 +530,7 @@ void constraintManager::buildSurfaceSearches()
     forAll(bm, patchI)
     {
         if (isA<emptyPolyPatch>(bm[patchI])) continue;
+        if (isA<processorPolyPatch>(bm[patchI])) continue;
 
         const labelList& meshPts = bm[patchI].meshPoints();
         bool hasSlide = false;

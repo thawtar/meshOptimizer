@@ -14,6 +14,8 @@ License
 
 #include "wolfeLineSearch.H"
 #include "cellGeometry.H"
+#include "syncTools.H"
+#include "PstreamReduceOps.H"
 
 namespace Foam
 {
@@ -25,6 +27,7 @@ wolfeLineSearch::wolfeLineSearch
     const polyMesh& mesh,
     const compositeObjective& objective,
     const vectorField& directionMask,
+    const scalarField& pointWeight,
     scalar c1,
     scalar c2,
     label maxIter
@@ -33,6 +36,7 @@ wolfeLineSearch::wolfeLineSearch
     mesh_(mesh),
     objective_(objective),
     directionMask_(directionMask),
+    pointWeight_(pointWeight),
     c1_(c1),
     c2_(c2),
     maxIter_(maxIter)
@@ -48,23 +52,36 @@ void wolfeLineSearch::evaluate
     vectorField& g
 ) const
 {
-    // f = -meanSphericity (minimization form)
+    // f = -meanSphericity (minimization form, already globally reduced)
     f = -objective_.meanSphericity(points);
 
     // Paper gradient: G_P = (1/M) * sum(dSph_i/dP) per point (Eq. 2)
+    // Already globally correct after sync in sphericityObjective::gradient
     const vectorField paperGrad = objective_.gradient(points);
 
     // Convert to true gradient of f = -meanSph:
     //   g[k] = -paperGrad[k] * M_k / nCells
-    // Since paperGrad[k] = (1/M_k)*sum(dSph_i/dP_k),
-    //   g[k] = -(1/nCells)*sum(dSph_i/dP_k) = d(-meanSph)/dP_k
+    // Need global nCells and global M per point
     const label nPoints = mesh_.nPoints();
     const labelListList& pointCells = mesh_.pointCells();
-    const label nCells = mesh_.nCells();
+
+    label globalNCells = mesh_.nCells();
+    Foam::reduce(globalNCells, sumOp<label>());
+
+    // Build global M per point (local M + sync)
+    labelList globalM(nPoints, 0);
     for (label k = 0; k < nPoints; ++k)
     {
-        const label M = pointCells[k].size();
-        g[k] = -paperGrad[k] * scalar(M) / scalar(nCells);
+        globalM[k] = pointCells[k].size();
+    }
+    syncTools::syncPointList
+    (
+        mesh_, globalM, plusEqOp<label>(), label(0)
+    );
+
+    for (label k = 0; k < nPoints; ++k)
+    {
+        g[k] = -paperGrad[k] * scalar(globalM[k]) / scalar(globalNCells);
 
         // Apply direction mask (freeze empty-patch direction)
         g[k] = cmptMultiply(g[k], directionMask_[k]);
@@ -78,6 +95,7 @@ bool wolfeLineSearch::allVolumesPositive(const pointField& points) const
     const faceList& faces = mesh_.faces();
     const labelList& faceOwner = mesh_.faceOwner();
 
+    bool localResult = true;
     for (label cellI = 0; cellI < mesh_.nCells(); ++cellI)
     {
         const scalar V = cellGeometry::cellVolume
@@ -86,10 +104,11 @@ bool wolfeLineSearch::allVolumesPositive(const pointField& points) const
         );
         if (V <= 0)
         {
-            return false;
+            localResult = false;
+            break;
         }
     }
-    return true;
+    return returnReduceAnd(localResult);
 }
 
 
@@ -137,6 +156,7 @@ label wolfeLineSearch::countNegativePyramids(const pointField& points) const
             }
         }
     }
+    Foam::reduce(count, sumOp<label>());
     return count;
 }
 
@@ -152,8 +172,8 @@ scalar wolfeLineSearch::search
     scalar maxAlpha
 ) const
 {
-    // Directional derivative at alpha=0
-    const scalar dg0 = vDot(g0, d);
+    // Directional derivative at alpha=0 (weighted for shared points)
+    const scalar dg0 = vDot(g0, d, pointWeight_);
 
     // Not a descent direction
     if (dg0 >= 0)
@@ -190,7 +210,7 @@ scalar wolfeLineSearch::search
         else
         {
             evaluate(xTrial, fAlpha, gAlpha);
-            const scalar dgAlpha = vDot(gAlpha, d);
+            const scalar dgAlpha = vDot(gAlpha, d, pointWeight_);
             const bool armijo = (fAlpha <= f0 + c1_ * alpha * dg0);
 
             // Track best Armijo-satisfying step
@@ -257,13 +277,29 @@ scalar wolfeLineSearch::search
 }
 
 
-scalar wolfeLineSearch::vDot(const vectorField& a, const vectorField& b)
+scalar wolfeLineSearch::vDot
+(
+    const vectorField& a,
+    const vectorField& b,
+    const scalarField& pointWeight
+)
 {
     scalar result = 0;
-    forAll(a, i)
+    if (pointWeight.size() > 0)
     {
-        result += a[i] & b[i];
+        forAll(a, i)
+        {
+            result += pointWeight[i] * (a[i] & b[i]);
+        }
     }
+    else
+    {
+        forAll(a, i)
+        {
+            result += a[i] & b[i];
+        }
+    }
+    Foam::reduce(result, sumOp<scalar>());
     return result;
 }
 

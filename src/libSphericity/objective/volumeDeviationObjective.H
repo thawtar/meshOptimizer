@@ -52,6 +52,11 @@ public:
         label ptI,
         const UList<point>& points
     ) const;
+
+    // Batch parallel functions: compute all points at once with single sync
+    // Returns scalarField/vectorField of size nPoints
+    scalarField allVolumeDeviations(const UList<point>& points) const;
+    vectorField allDVolumeDeviation_dPoint(const UList<point>& points) const;
 };
 
 }

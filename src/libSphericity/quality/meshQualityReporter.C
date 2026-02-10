@@ -14,6 +14,7 @@ License
 
 #include "meshQualityReporter.H"
 #include "cellGeometry.H"
+#include "PstreamReduceOps.H"
 
 namespace Foam
 {
@@ -50,9 +51,15 @@ void meshQualityReporter::reportSphericity(const pointField& points) const
         sumSph += sph;
     }
 
+    Foam::reduce(minSph, minOp<scalar>());
+    Foam::reduce(maxSph, maxOp<scalar>());
+    Foam::reduce(sumSph, sumOp<scalar>());
+    label globalNCells = nCells;
+    Foam::reduce(globalNCells, sumOp<label>());
+
     Info<< "  Sphericity: min=" << minSph
         << " max=" << maxSph
-        << " mean=" << sumSph / max(scalar(nCells), SMALL) << endl;
+        << " mean=" << sumSph / max(scalar(globalNCells), SMALL) << endl;
 }
 
 
@@ -87,6 +94,10 @@ void meshQualityReporter::reportVolumes(const pointField& points) const
         }
     }
 
+    Foam::reduce(minVol, minOp<scalar>());
+    Foam::reduce(maxVol, maxOp<scalar>());
+    Foam::reduce(negCount, sumOp<label>());
+
     Info<< "  Volume: min=" << minVol
         << " max=" << maxVol
         << " negative=" << negCount << endl;
@@ -112,6 +123,7 @@ scalar meshQualityReporter::minSphericity(const pointField& points) const
     {
         result = min(result, objective_.cellSphericity(cellI, points));
     }
+    Foam::reduce(result, minOp<scalar>());
     return result;
 }
 
@@ -123,6 +135,7 @@ scalar meshQualityReporter::maxSphericity(const pointField& points) const
     {
         result = max(result, objective_.cellSphericity(cellI, points));
     }
+    Foam::reduce(result, maxOp<scalar>());
     return result;
 }
 
@@ -148,6 +161,7 @@ scalar meshQualityReporter::minVolume(const pointField& points) const
             cellGeometry::cellVolume(points, cells[cellI], faces, faceOwner, cellI)
         );
     }
+    Foam::reduce(result, minOp<scalar>());
     return result;
 }
 
@@ -175,6 +189,7 @@ label meshQualityReporter::negativeVolumeCount
             count++;
         }
     }
+    Foam::reduce(count, sumOp<label>());
     return count;
 }
 

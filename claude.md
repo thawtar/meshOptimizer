@@ -692,10 +692,63 @@ constraints
    - High frac → generous displacement budget (convergence)
    - Pyramid check → hard reject of topology-degrading steps (safety)
 
-### Phase 5: Parallelism
-- `syncTools` calls in gradient computation
-- Global reductions in L-BFGS
-- Serial/parallel equivalence test
+### Phase 5: Parallelism -- COMPLETE
+
+Implemented MPI parallel support using OpenFOAM's built-in `syncTools` and `Pstream` infrastructure. Design principle: sync inside each class so each returns globally-correct values; `syncTools::syncPointList` and `Foam::reduce` are no-ops in serial, so zero serial performance overhead.
+
+**Core problem solved:** `mesh_.pointCells()` returns only LOCAL cells per rank, so processor boundary points got incomplete gradient sums and wrong M counts. Additionally, scalar reductions (dot products, mean sphericity, volume checks) were local-only.
+
+**Changes per file:**
+
+- **`constraintManager.C`**: Skip `processorPolyPatch` alongside `emptyPolyPatch` in point classification, wall detection, and surface search building. After local classification, sync `pointType_` (`maxEqOp`), `surfaceNormal_` (`plusEqOp` + renormalize), `edgeDirection_` (`plusEqOp` + renormalize). After layer detection, sync `layerNormal_` and reclassify INTERIOR→LAYER_CELL where remote contributions arrive.
+
+- **`sphericityObjective.C`**: `meanSphericity()` uses global reduce for total and nCells. `gradient()` restructured to accumulate-sync-divide pattern: accumulate raw `gradSum` and `pointCellCount`, sync both via `syncTools::syncPointList(plusEqOp)`, then divide.
+
+- **`volumeDeviationObjective.H/C`**: Added 2 batch methods (`allVolumeDeviations`, `allDVolumeDeviation_dPoint`) that accumulate per-point quantities, sync once, then compute. Minimizes sync passes for layer cell gradient.
+
+- **`compositeObjective.C`**: `gradient()` accumulates `sphSum`/`sphCount` per layer point, syncs both, then uses batch V_dev functions for globally-correct composite gradient.
+
+- **`wolfeLineSearch.H/C`**: Added `const scalarField& pointWeight_` member for weighted dot products (avoids double-counting shared processor boundary points). `vDot()` supports optional point weight + global reduce. `evaluate()` uses global nCells and global M. `allVolumesPositive()` uses `returnReduceAnd`. `countNegativePyramids()` uses global reduce.
+
+- **`lbfgsOptimizer.H/C`**: Added `scalarField pointWeight_` (1/N where N = ranks sharing point, built via `buildPointWeight`). All `vDot` calls pass `pointWeight_`. `maxAlpha` globally reduced via `minOp`. `buildDirectionMask` synced via `minEqOp<vector>`. `buildCharLength` synced via `minEqOp<scalar>`.
+
+- **`meshQualityReporter.C`**: Added `Foam::reduce` calls to all report functions and accessors.
+
+- **`sphericityOptimizeMesh.C`**: Cell count uses `returnReduce(mesh.nCells(), sumOp<label>())`.
+
+- **`testSphericity.C`**: Updated `wolfeLineSearch` constructor calls to include `pointWeight`. Added Tests 22-24 guarded by `Pstream::parRun()`.
+
+**Test results:**
+
+| Test | Description | Result |
+|------|-------------|--------|
+| 1-21 | All serial tests | All pass (unchanged) |
+| 22 | Parallel gradient sync | Pass: meanSphericity consistent across ranks, gradient nonzero |
+| 23 | Parallel optimization | Pass: sphericity improves, no neg volumes, consistent across ranks |
+| 24 | Parallel vDot consistency | Pass: same value on all ranks, positive |
+
+**Serial vs Parallel comparison (cavity mesh, 2 ranks):**
+
+| Metric | Serial | Parallel | Match |
+|--------|--------|----------|-------|
+| Final mean sphericity | 0.848787 | 0.848787 | Exact |
+| Final min sphericity | 0.80244 | 0.80244 | Exact |
+| Final max sphericity | 0.87158 | 0.87158 | Exact |
+| Min volume | 2.196e-6 | 2.196e-6 | Exact |
+| Max non-orthogonality | 30.5 | 30.5 | Exact |
+| Max skewness | 1.30 | 1.30 | Exact |
+| checkMesh | Mesh OK | Mesh OK | Both pass |
+| Iterations | 56 | 49 | Minor difference (FP reduction order) |
+
+**Key implementation details:**
+
+- Point weight = `1/N` where N = number of ranks sharing the point. Built by: set all to 1.0, `syncPointList(plusEqOp)`, invert. Used in all `vDot` calls to avoid double-counting.
+- `maxEqOp<label>` for constraint type sync (most restrictive wins across processors).
+- `minEqOp<vector>` for direction mask sync (zero propagates from any rank — component-wise min).
+- `minEqOp<scalar>` for characteristic length sync (smallest cell volume governs displacement clamping).
+- Layer normal sync bug: after `plusEqOp`, ALL LAYER_CELL points must be renormalized (not just newly classified ones), since locally-classified points get their normals doubled by the sync.
+- FD gradient tests are serial-only (perturbation on one rank doesn't propagate to other ranks).
+- `reconstructPar` fails on optimizer output (no `pointProcAddressing`); use `mpirun checkMesh -parallel` instead.
 
 ### Phase 6: Mesh Motion Integration
 - `sphericityMotionSolver` extending OpenFOAM's `motionSolver`
@@ -770,6 +823,20 @@ constraints
 29. **Fixed boundaries preserve skewness better than sliding boundaries.** On the cavity mesh, changing from `type fixed` to `type slide` improved sphericity (+2.3%) but nearly doubled skewness (1.81 → 3.38). For meshes where boundary shape must be preserved exactly, use `type fixed`.
 
 30. **Low c2 and high maxDisplacementFraction complement each other.** Low c2 limits step acceptance (quality safeguard), while high frac allows the optimizer to search a wider displacement range before clamping. Together they give both safety and convergence.
+
+31. **Processor patches must be skipped in constraint classification.** `processorPolyPatch` is NOT `emptyPolyPatch`, so without explicit skip, processor boundary points get wrongly classified as `BOUNDARY_SLIDE`. Add `isA<processorPolyPatch>` checks alongside `isA<emptyPolyPatch>` in `classifyPoints`, `detectLayerCells`, and `buildSurfaceSearches`.
+
+32. **Point weight for parallel dot products.** Shared processor boundary points hold the complete synced value on each rank. Without weights, `vDot` double-counts them. Weight = `1/N` where N = number of ranks sharing the point. Built by: `set all to 1.0, syncPointList(plusEqOp), invert`.
+
+33. **Accumulate-sync-divide pattern for gradients.** Do NOT divide by M locally then sync. Instead: accumulate raw `gradSum` and `pointCellCount` separately, sync both via `syncPointList(plusEqOp)`, then divide. This is the canonical OpenFOAM pattern.
+
+34. **Layer normal sync bug.** After `syncTools::syncPointList(plusEqOp)` for `layerNormal_`, ALL `LAYER_CELL` points must be renormalized — not just newly classified ones. Points already classified locally get their normals doubled by the additive sync.
+
+35. **FD gradient tests are serial-only in parallel.** Perturbation of a shared point only occurs on one rank, making the FD approximation incorrect. Parallel tests verify consistency/convergence instead.
+
+36. **`reconstructPar` fails on optimizer output.** The optimizer writes mesh data without `pointProcAddressing`. Use `mpirun checkMesh -parallel` to verify parallel results instead of reconstructing.
+
+37. **`minEqOp<vector>` for direction mask sync.** Component-wise min ensures zero propagates from any rank (if one rank sees an empty patch, the zero mask propagates to all ranks sharing those points).
 
 ---
 
