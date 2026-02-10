@@ -153,6 +153,7 @@ int main(int argc, char *argv[])
     const pointField& origPoints = mesh.points();
     const faceList& faces = mesh.faces();
     const cellList& cells = mesh.cells();
+    const labelList& faceOwner = mesh.faceOwner();
     const label nCells = mesh.nCells();
     const label nPoints = mesh.nPoints();
 
@@ -284,7 +285,7 @@ int main(int argc, char *argv[])
                 const vector dV_analytical =
                     cellGeometry::dCellVolume_dPoint
                     (
-                        origPoints, c, faces, ptI
+                        origPoints, c, faces, faceOwner, cellI, ptI
                     );
 
                 vector dV_numerical(Zero);
@@ -296,9 +297,9 @@ int main(int argc, char *argv[])
                     ptsMinus[ptI][comp] -= eps;
 
                     const scalar volPlus =
-                        cellGeometry::cellVolume(ptsPlus, c, faces);
+                        cellGeometry::cellVolume(ptsPlus, c, faces, faceOwner, cellI);
                     const scalar volMinus =
-                        cellGeometry::cellVolume(ptsMinus, c, faces);
+                        cellGeometry::cellVolume(ptsMinus, c, faces, faceOwner, cellI);
 
                     dV_numerical[comp] =
                         (volPlus - volMinus) / (2.0 * eps);
@@ -752,7 +753,7 @@ int main(int argc, char *argv[])
         {
             const scalar V = cellGeometry::cellVolume
             (
-                optimizedPoints, cells[cellI], faces
+                optimizedPoints, cells[cellI], faces, faceOwner, cellI
             );
             if (V <= 0)
             {
@@ -889,7 +890,7 @@ int main(int argc, char *argv[])
         {
             const scalar V = cellGeometry::cellVolume
             (
-                origPoints, cells[cellI], faces
+                origPoints, cells[cellI], faces, faceOwner, cellI
             );
             manualMinVol = min(manualMinVol, V);
             if (V <= 0)
@@ -1279,7 +1280,7 @@ int main(int argc, char *argv[])
         {
             const scalar V = cellGeometry::cellVolume
             (
-                optPoints, cells[cellI], faces
+                optPoints, cells[cellI], faces, faceOwner, cellI
             );
             if (V <= 0)
             {
@@ -1811,7 +1812,7 @@ int main(int argc, char *argv[])
         {
             const scalar V = cellGeometry::cellVolume
             (
-                optPoints, cells[cellI], faces
+                optPoints, cells[cellI], faces, faceOwner, cellI
             );
             if (V <= 0)
             {
@@ -1982,7 +1983,7 @@ int main(int argc, char *argv[])
         {
             const scalar V = cellGeometry::cellVolume
             (
-                optPoints, cells[cellI], faces
+                optPoints, cells[cellI], faces, faceOwner, cellI
             );
             if (V <= 0)
             {

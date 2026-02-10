@@ -112,22 +112,29 @@ scalar cellGeometry::cellVolume
 (
     const UList<point>& points,
     const cell& c,
-    const faceList& faces
+    const faceList& faces,
+    const labelList& faceOwner,
+    const label cellI
 )
 {
     // Eq. 9: Vc = sum(Vp_k)
+    // Face points are stored CCW from the owner side. For cells that
+    // are the neighbour of a face, the cross product in pyramidVolume
+    // has the wrong sign. Multiply by -1 to correct.
     const label nFaces = c.size();
 
-    // First compute cell centre
+    // First compute cell centre (winding-invariant)
     const point Cc = cellCentre(points, c, faces);
 
     scalar vol(0);
 
     for (label fi = 0; fi < nFaces; ++fi)
     {
-        const face& f = faces[c[fi]];
+        const label fI = c[fi];
+        const face& f = faces[fI];
         const point Cf = faceGeometry::faceCentre(points, f);
-        vol += faceGeometry::pyramidVolume(points, f, Cf, Cc);
+        const scalar sign = (faceOwner[fI] == cellI) ? 1.0 : -1.0;
+        vol += sign * faceGeometry::pyramidVolume(points, f, Cf, Cc);
     }
 
     return vol;
@@ -139,13 +146,16 @@ vector cellGeometry::dCellVolume_dPoint
     const UList<point>& points,
     const cell& c,
     const faceList& faces,
+    const labelList& faceOwner,
+    const label cellI,
     const label pointI
 )
 {
-    // dVc/dP = sum(dVp_k/dP) with chain rule through Cf_k and Cc
+    // dVc/dP = sum(sign_k * dVp_k/dP) with chain rule through Cf_k and Cc
+    // Sign correction for neighbour faces (same as cellVolume)
     const label nFaces = c.size();
 
-    // Compute cell centre and its derivative
+    // Compute cell centre and its derivative (winding-invariant)
     const point Cc = cellCentre(points, c, faces);
     const tensor dCc_dP = dCellCentre_dPoint(points, c, faces, pointI);
 
@@ -153,12 +163,15 @@ vector cellGeometry::dCellVolume_dPoint
 
     for (label fi = 0; fi < nFaces; ++fi)
     {
-        const face& f = faces[c[fi]];
+        const label fI = c[fi];
+        const face& f = faces[fI];
         const point Cf = faceGeometry::faceCentre(points, f);
         const tensor dCf_dP =
             faceGeometry::dFaceCentre_dPoint(points, f, pointI);
 
-        result += faceGeometry::dPyramidVolume_dPoint
+        const scalar sign = (faceOwner[fI] == cellI) ? 1.0 : -1.0;
+
+        result += sign * faceGeometry::dPyramidVolume_dPoint
         (
             points, f, Cf, Cc, dCf_dP, dCc_dP, pointI
         );

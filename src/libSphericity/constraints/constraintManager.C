@@ -355,7 +355,7 @@ void constraintManager::detectLayerCells(const dictionary& dict)
 
         const scalar faceArea = mag(faces[fI].areaNormal(points));
         const scalar V =
-            cellGeometry::cellVolume(points, cells[cellI], faces);
+            cellGeometry::cellVolume(points, cells[cellI], faces, own, cellI);
 
         if (faceArea <= SMALL || V <= SMALL) continue;
 
@@ -397,7 +397,7 @@ void constraintManager::detectLayerCells(const dictionary& dict)
 
                 const scalar faceArea = mag(faces[fI].areaNormal(points));
                 const scalar V =
-                    cellGeometry::cellVolume(points, cells[cellI], faces);
+                    cellGeometry::cellVolume(points, cells[cellI], faces, own, cellI);
 
                 if (faceArea <= SMALL || V <= SMALL) continue;
 

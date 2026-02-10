@@ -375,6 +375,7 @@ scalarField lbfgsOptimizer::buildCharLength(const polyMesh& mesh)
     const label nPoints = mesh.nPoints();
     const cellList& cells = mesh.cells();
     const faceList& faces = mesh.faces();
+    const labelList& faceOwner = mesh.faceOwner();
     const labelListList& pointCells = mesh.pointCells();
 
     scalarField charLen(nPoints, GREAT);
@@ -388,7 +389,7 @@ scalarField lbfgsOptimizer::buildCharLength(const polyMesh& mesh)
         {
             const scalar V = cellGeometry::cellVolume
             (
-                mesh.points(), cells[pc[ci]], faces
+                mesh.points(), cells[pc[ci]], faces, faceOwner, pc[ci]
             );
             minVol = min(minVol, V);
         }

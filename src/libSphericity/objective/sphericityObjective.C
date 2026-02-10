@@ -45,8 +45,9 @@ scalar sphericityObjective::cellSphericity
 
     const cell& c = mesh_.cells()[cellI];
     const faceList& faces = mesh_.faces();
+    const labelList& faceOwner = mesh_.faceOwner();
 
-    const scalar V = cellGeometry::cellVolume(points, c, faces);
+    const scalar V = cellGeometry::cellVolume(points, c, faces, faceOwner, cellI);
     const scalar S = cellGeometry::cellSurface(points, c, faces);
 
     if (V <= SMALL || S <= SMALL)
@@ -105,8 +106,9 @@ vector sphericityObjective::dSphericity_dPoint
 
     const cell& c = mesh_.cells()[cellI];
     const faceList& faces = mesh_.faces();
+    const labelList& faceOwner = mesh_.faceOwner();
 
-    const scalar V = cellGeometry::cellVolume(points, c, faces);
+    const scalar V = cellGeometry::cellVolume(points, c, faces, faceOwner, cellI);
     const scalar S = cellGeometry::cellSurface(points, c, faces);
 
     if (V <= SMALL || S <= SMALL)
@@ -115,7 +117,7 @@ vector sphericityObjective::dSphericity_dPoint
     }
 
     const vector dS = cellGeometry::dCellSurface_dPoint(points, c, faces, pointI);
-    const vector dV = cellGeometry::dCellVolume_dPoint(points, c, faces, pointI);
+    const vector dV = cellGeometry::dCellVolume_dPoint(points, c, faces, faceOwner, cellI, pointI);
 
     const scalar pi = constant::mathematical::pi;
     const scalar sixCbrt = pow(6.0, 1.0/3.0);

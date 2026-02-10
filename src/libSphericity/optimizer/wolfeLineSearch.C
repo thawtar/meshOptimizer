@@ -76,12 +76,13 @@ bool wolfeLineSearch::allVolumesPositive(const pointField& points) const
 {
     const cellList& cells = mesh_.cells();
     const faceList& faces = mesh_.faces();
+    const labelList& faceOwner = mesh_.faceOwner();
 
     for (label cellI = 0; cellI < mesh_.nCells(); ++cellI)
     {
         const scalar V = cellGeometry::cellVolume
         (
-            points, cells[cellI], faces
+            points, cells[cellI], faces, faceOwner, cellI
         );
         if (V <= 0)
         {

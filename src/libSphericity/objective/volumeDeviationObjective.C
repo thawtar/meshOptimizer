@@ -48,13 +48,17 @@ scalar volumeDeviationObjective::volumeDeviation
 
     const faceList& faces = mesh_.faces();
     const cellList& cells = mesh_.cells();
+    const labelList& faceOwner = mesh_.faceOwner();
 
     // Compute cell volumes and mean
     scalar Vbar = 0;
     scalarList Vi(M);
     for (label ci = 0; ci < M; ++ci)
     {
-        Vi[ci] = cellGeometry::cellVolume(points, cells[pc[ci]], faces);
+        Vi[ci] = cellGeometry::cellVolume
+        (
+            points, cells[pc[ci]], faces, faceOwner, pc[ci]
+        );
         Vbar += Vi[ci];
     }
     Vbar /= scalar(M);
@@ -100,6 +104,7 @@ vector volumeDeviationObjective::dVolumeDeviation_dPoint
 
     const faceList& faces = mesh_.faces();
     const cellList& cells = mesh_.cells();
+    const labelList& faceOwner = mesh_.faceOwner();
 
     // Compute volumes, volume derivatives, and mean volume
     scalarList Vi(M);
@@ -109,10 +114,13 @@ vector volumeDeviationObjective::dVolumeDeviation_dPoint
 
     for (label ci = 0; ci < M; ++ci)
     {
-        Vi[ci] = cellGeometry::cellVolume(points, cells[pc[ci]], faces);
+        Vi[ci] = cellGeometry::cellVolume
+        (
+            points, cells[pc[ci]], faces, faceOwner, pc[ci]
+        );
         dVi[ci] = cellGeometry::dCellVolume_dPoint
         (
-            points, cells[pc[ci]], faces, ptI
+            points, cells[pc[ci]], faces, faceOwner, pc[ci], ptI
         );
         Vbar += Vi[ci];
         dVbar += dVi[ci];

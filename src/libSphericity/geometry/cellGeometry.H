@@ -69,11 +69,16 @@ public:
     );
 
     // Cell volume = sum of pyramid volumes (Eq. 9)
+    // faceOwner and cellI are needed to determine face orientation:
+    // faces are stored CCW from owner side; for neighbour cells,
+    // the pyramid volume sign must be flipped.
     static scalar cellVolume
     (
         const UList<point>& points,
         const cell& c,
-        const faceList& faces
+        const faceList& faces,
+        const labelList& faceOwner,
+        const label cellI
     );
 
     // Derivative of cell volume w.r.t. point P
@@ -82,6 +87,8 @@ public:
         const UList<point>& points,
         const cell& c,
         const faceList& faces,
+        const labelList& faceOwner,
+        const label cellI,
         const label pointI
     );
 };

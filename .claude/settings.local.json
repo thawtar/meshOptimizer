@@ -17,7 +17,11 @@
       "Bash(git rm:*)",
       "Bash(git status:*)",
       "Bash(nm:*)",
-      "Bash(wclean:*)"
+      "Bash(wclean:*)",
+      "Bash(checkMesh)",
+      "Bash(sphericityOptimizeMesh)",
+      "Bash(checkMesh:*)",
+      "Bash(git check-ignore:*)"
     ]
   }
 }

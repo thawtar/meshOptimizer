@@ -66,6 +66,7 @@ void meshQualityReporter::reportVolumes(const pointField& points) const
 {
     const cellList& cells = mesh_.cells();
     const faceList& faces = mesh_.faces();
+    const labelList& faceOwner = mesh_.faceOwner();
     const label nCells = mesh_.nCells();
 
     scalar minVol = GREAT;
@@ -76,7 +77,7 @@ void meshQualityReporter::reportVolumes(const pointField& points) const
     {
         const scalar V = cellGeometry::cellVolume
         (
-            points, cells[cellI], faces
+            points, cells[cellI], faces, faceOwner, cellI
         );
         minVol = min(minVol, V);
         maxVol = max(maxVol, V);
@@ -136,6 +137,7 @@ scalar meshQualityReporter::minVolume(const pointField& points) const
 {
     const cellList& cells = mesh_.cells();
     const faceList& faces = mesh_.faces();
+    const labelList& faceOwner = mesh_.faceOwner();
 
     scalar result = GREAT;
     for (label cellI = 0; cellI < mesh_.nCells(); ++cellI)
@@ -143,7 +145,7 @@ scalar meshQualityReporter::minVolume(const pointField& points) const
         result = min
         (
             result,
-            cellGeometry::cellVolume(points, cells[cellI], faces)
+            cellGeometry::cellVolume(points, cells[cellI], faces, faceOwner, cellI)
         );
     }
     return result;
@@ -163,11 +165,12 @@ label meshQualityReporter::negativeVolumeCount
 {
     const cellList& cells = mesh_.cells();
     const faceList& faces = mesh_.faces();
+    const labelList& faceOwner = mesh_.faceOwner();
 
     label count = 0;
     for (label cellI = 0; cellI < mesh_.nCells(); ++cellI)
     {
-        if (cellGeometry::cellVolume(points, cells[cellI], faces) <= 0)
+        if (cellGeometry::cellVolume(points, cells[cellI], faces, faceOwner, cellI) <= 0)
         {
             count++;
         }
