@@ -65,8 +65,8 @@ public:
         vectorField& g
     ) const;
 
-    // Check all cell volumes > 0 using cellGeometry
-    bool allVolumesPositive(const pointField& points) const;
+    // Count cells with non-positive volume using cellGeometry
+    label countNegativeVolumes(const pointField& points) const;
 
     // Count faces with negative pyramid volumes (inverted faces)
     // Uses OpenFOAM face::centre/areaNormal (safe for quality check)

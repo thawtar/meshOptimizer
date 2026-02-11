@@ -90,7 +90,7 @@ void wolfeLineSearch::evaluate
 }
 
 
-bool wolfeLineSearch::allVolumesPositive(const pointField& points) const
+label wolfeLineSearch::countNegativeVolumes(const pointField& points) const
 {
     const cellList& cells = mesh_.cells();
     const faceList& faces = mesh_.faces();
@@ -102,7 +102,7 @@ bool wolfeLineSearch::allVolumesPositive(const pointField& points) const
         points, faces, mesh_.nFaces()
     );
 
-    bool localResult = true;
+    label count = 0;
     for (label cellI = 0; cellI < mesh_.nCells(); ++cellI)
     {
         const scalar V = cellGeometry::cellVolume
@@ -112,11 +112,11 @@ bool wolfeLineSearch::allVolumesPositive(const pointField& points) const
         );
         if (V <= 0)
         {
-            localResult = false;
-            break;
+            ++count;
         }
     }
-    return returnReduceAnd(localResult);
+    Foam::reduce(count, sumOp<label>());
+    return count;
 }
 
 
@@ -189,7 +189,8 @@ scalar wolfeLineSearch::search
         return 0;
     }
 
-    // Count initial bad pyramids so we only reject steps that make it worse
+    // Count initial bad volumes and pyramids so we only reject steps that make it worse
+    const label initialBadVolumes = countNegativeVolumes(x);
     const label initialBadPyramids = countNegativePyramids(x);
 
     scalar alphaLo = 0;
@@ -208,7 +209,7 @@ scalar wolfeLineSearch::search
 
         if
         (
-            !allVolumesPositive(xTrial)
+            countNegativeVolumes(xTrial) > initialBadVolumes
          || countNegativePyramids(xTrial) > initialBadPyramids
         )
         {

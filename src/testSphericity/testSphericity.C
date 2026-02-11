@@ -678,7 +678,7 @@ int main(int argc, char *argv[])
                 xNew[i] += alpha * d[i];
             }
 
-            if (lineSearch.allVolumesPositive(xNew))
+            if (lineSearch.countNegativeVolumes(xNew) == 0)
             {
                 stats.nPass++;
                 Info<< "  All volumes positive after step" << endl;
@@ -2090,16 +2090,17 @@ int main(int argc, char *argv[])
         {
             const label distortedBadPyr =
                 ls.countNegativePyramids(badPoints);
-            const bool volsOK = ls.allVolumesPositive(badPoints);
+            const label distortedBadVols =
+                ls.countNegativeVolumes(badPoints);
 
             // Distortion should increase bad pyramids or create neg volumes
-            if (distortedBadPyr > initialBadPyr || !volsOK)
+            if (distortedBadPyr > initialBadPyr || distortedBadVols > 0)
             {
                 stats.nPass++;
                 Info<< "  Distortion detected:"
                     << " bad_pyramids=" << distortedBadPyr
                     << " (was " << initialBadPyr << ")"
-                    << " volumes_ok=" << volsOK << endl;
+                    << " neg_volumes=" << distortedBadVols << endl;
             }
             else
             {

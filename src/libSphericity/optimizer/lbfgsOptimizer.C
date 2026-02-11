@@ -189,8 +189,10 @@ pointField lbfgsOptimizer::optimize()
         constraints_->projectGradient(g);
     }
 
+    const label initialNegVols = lineSearch_.countNegativeVolumes(x);
     Info<< "L-BFGS: initial f = " << f
-        << " (mean sphericity = " << -f << ")" << endl;
+        << " (mean sphericity = " << -f << ")"
+        << "  neg_vols = " << initialNegVols << endl;
 
     for (label iter = 0; iter < maxIterations_; ++iter)
     {
@@ -300,8 +302,10 @@ pointField lbfgsOptimizer::optimize()
         {
             const scalar gNormNew =
                 Foam::sqrt(wolfeLineSearch::vDot(g, g, pointWeight_));
+            const label curNegVols = lineSearch_.countNegativeVolumes(x);
             Info<< "  Iter " << iter << ": f = " << f
                 << "  mean_sph = " << -f
+                << "  neg_vols = " << curNegVols
                 << "  |g| = " << gNormNew
                 << "  alpha = " << alpha << endl;
         }
@@ -401,7 +405,7 @@ scalarField lbfgsOptimizer::buildCharLength(const polyMesh& mesh)
             (
                 mesh.points(), cells[pc[ci]], faces, faceOwner, pc[ci]
             );
-            minVol = min(minVol, V);
+            minVol = min(minVol, mag(V));
         }
 
         if (minVol > SMALL)
