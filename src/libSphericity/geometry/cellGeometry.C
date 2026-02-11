@@ -314,5 +314,52 @@ vector cellGeometry::dCellVolume_dPoint
     return result;
 }
 
+
+scalarField cellGeometry::computeAllCellVolumes
+(
+    const UList<point>& points,
+    const cellList& cells,
+    const faceList& faces,
+    const labelList& faceOwner,
+    const label nCells,
+    const pointField& faceCentres
+)
+{
+    scalarField volumes(nCells);
+
+    for (label cellI = 0; cellI < nCells; ++cellI)
+    {
+        volumes[cellI] = cellVolume
+        (
+            points, cells[cellI], faces, faceOwner, cellI, faceCentres
+        );
+    }
+
+    return volumes;
+}
+
+
+scalarField cellGeometry::computeAllCellSurfaces
+(
+    const UList<point>& points,
+    const cellList& cells,
+    const faceList& faces,
+    const label nCells,
+    const pointField& faceCentres
+)
+{
+    scalarField surfaces(nCells);
+
+    for (label cellI = 0; cellI < nCells; ++cellI)
+    {
+        surfaces[cellI] = cellSurface
+        (
+            points, cells[cellI], faces, faceCentres
+        );
+    }
+
+    return surfaces;
+}
+
 }
 // ************************************************************************* //

@@ -22,6 +22,12 @@ License
 namespace Foam
 {
 
+// * * * * * * * * * * * * * Static Data Members  * * * * * * * * * * * * * //
+
+const scalar sphericityObjective::coeff_ =
+    pow(6.0, 1.0/3.0) * pow(constant::mathematical::pi, 1.0/6.0);
+
+
 // * * * * * * * * * * * * * * * Constructors  * * * * * * * * * * * * * * * //
 
 sphericityObjective::sphericityObjective(const polyMesh& mesh)
@@ -54,11 +60,8 @@ scalar sphericityObjective::cellSphericity_
         return 0;
     }
 
-    const scalar pi = constant::mathematical::pi;
-    const scalar numerator = pow(6.0 * V / pi, 1.0/3.0);
-    const scalar denominator = sqrt(S / pi);
-
-    return numerator / max(denominator, SMALL);
+    // Sph = coeff * V^(1/3) / S^(1/2)  where coeff = 6^(1/3) * pi^(1/6)
+    return coeff_ * pow(V, 1.0/3.0) / max(sqrt(S), SMALL);
 }
 
 
@@ -80,10 +83,28 @@ vector sphericityObjective::dSphericity_dPoint_
     );
     const scalar S = cellGeometry::cellSurface(points, c, faces, faceCentres);
 
+    return dSphericity_dPoint_(cellI, pointI, points, faceCentres, V, S);
+}
+
+
+vector sphericityObjective::dSphericity_dPoint_
+(
+    const label cellI,
+    const label pointI,
+    const UList<point>& points,
+    const pointField& faceCentres,
+    scalar V,
+    scalar S
+) const
+{
     if (V <= SMALL || S <= SMALL)
     {
         return vector(Zero);
     }
+
+    const cell& c = mesh_.cells()[cellI];
+    const faceList& faces = mesh_.faces();
+    const labelList& faceOwner = mesh_.faceOwner();
 
     const vector dS = cellGeometry::dCellSurface_dPoint
     (
@@ -94,18 +115,13 @@ vector sphericityObjective::dSphericity_dPoint_
         points, c, faces, faceOwner, cellI, pointI, faceCentres
     );
 
-    const scalar pi = constant::mathematical::pi;
-    const scalar sixCbrt = pow(6.0, 1.0/3.0);
-    const scalar piSixth = pow(pi, 1.0/6.0);
-    const scalar coeff = sixCbrt * piSixth;
-
     const scalar Vcbrt = pow(V, 1.0/3.0);
     const scalar Vsqrt3 = pow(V, 2.0/3.0);
     const scalar Ssqrt = sqrt(S);
     const scalar S32 = S * Ssqrt;
 
-    const vector term1 = -(coeff * Vcbrt / (2.0 * S32)) * dS;
-    const vector term2 = (coeff / (3.0 * Ssqrt * Vsqrt3)) * dV;
+    const vector term1 = -(coeff_ * Vcbrt / (2.0 * S32)) * dS;
+    const vector term2 = (coeff_ / (3.0 * Ssqrt * Vsqrt3)) * dV;
 
     return term1 + term2;
 }
@@ -139,11 +155,7 @@ scalar sphericityObjective::cellSphericity
         return 0;
     }
 
-    const scalar pi = constant::mathematical::pi;
-    const scalar numerator = pow(6.0 * V / pi, 1.0/3.0);
-    const scalar denominator = sqrt(S / pi);
-
-    return numerator / max(denominator, SMALL);
+    return coeff_ * pow(V, 1.0/3.0) / max(sqrt(S), SMALL);
 }
 
 
@@ -168,17 +180,33 @@ scalar sphericityObjective::meanSphericity(const UList<point>& points) const
 {
     const label nCells = mesh_.nCells();
 
-    // Pre-compute all face centres once
+    // Pre-compute all face centres, cell volumes, and cell surfaces once
     const pointField faceCentres = faceGeometry::computeAllFaceCentres
     (
         points, mesh_.faces(), mesh_.nFaces()
+    );
+    const scalarField cellVols = cellGeometry::computeAllCellVolumes
+    (
+        points, mesh_.cells(), mesh_.faces(), mesh_.faceOwner(),
+        nCells, faceCentres
+    );
+    const scalarField cellSurfs = cellGeometry::computeAllCellSurfaces
+    (
+        points, mesh_.cells(), mesh_.faces(),
+        nCells, faceCentres
     );
 
     scalar total(0);
 
     for (label cellI = 0; cellI < nCells; ++cellI)
     {
-        total += cellSphericity_(cellI, points, faceCentres);
+        const scalar V = cellVols[cellI];
+        const scalar S = cellSurfs[cellI];
+
+        if (V > SMALL && S > SMALL)
+        {
+            total += coeff_ * pow(V, 1.0/3.0) / max(sqrt(S), SMALL);
+        }
     }
 
     Foam::reduce(total, sumOp<scalar>());
@@ -225,21 +253,16 @@ vector sphericityObjective::dSphericity_dPoint
     const vector dS = cellGeometry::dCellSurface_dPoint(points, c, faces, pointI);
     const vector dV = cellGeometry::dCellVolume_dPoint(points, c, faces, faceOwner, cellI, pointI);
 
-    const scalar pi = constant::mathematical::pi;
-    const scalar sixCbrt = pow(6.0, 1.0/3.0);
-    const scalar piSixth = pow(pi, 1.0/6.0);
-    const scalar coeff = sixCbrt * piSixth;
-
     const scalar Vcbrt = pow(V, 1.0/3.0);
     const scalar Vsqrt3 = pow(V, 2.0/3.0);
     const scalar Ssqrt = sqrt(S);
     const scalar S32 = S * Ssqrt;
 
     // Term 1: -(coeff * V^(1/3) * dS) / (2 * S^(3/2))
-    const vector term1 = -(coeff * Vcbrt / (2.0 * S32)) * dS;
+    const vector term1 = -(coeff_ * Vcbrt / (2.0 * S32)) * dS;
 
     // Term 2: (coeff * dV) / (3 * sqrt(S) * V^(2/3))
-    const vector term2 = (coeff / (3.0 * Ssqrt * Vsqrt3)) * dV;
+    const vector term2 = (coeff_ / (3.0 * Ssqrt * Vsqrt3)) * dV;
 
     return term1 + term2;
 }
@@ -257,15 +280,26 @@ vectorField sphericityObjective::gradient(const UList<point>& points) const
     // Parallel: accumulate raw sums, sync, then divide by global M
 
     const label nPoints = mesh_.nPoints();
+    const label nCells = mesh_.nCells();
     vectorField gradSum(nPoints, vector(Zero));
     labelList pointCellCount(nPoints, 0);
 
     const labelListList& pointCells = mesh_.pointCells();
 
-    // Pre-compute all face centres once
+    // Pre-compute all face centres, cell volumes, and cell surfaces once
     const pointField faceCentres = faceGeometry::computeAllFaceCentres
     (
         points, mesh_.faces(), mesh_.nFaces()
+    );
+    const scalarField cellVols = cellGeometry::computeAllCellVolumes
+    (
+        points, mesh_.cells(), mesh_.faces(), mesh_.faceOwner(),
+        nCells, faceCentres
+    );
+    const scalarField cellSurfs = cellGeometry::computeAllCellSurfaces
+    (
+        points, mesh_.cells(), mesh_.faces(),
+        nCells, faceCentres
     );
 
     for (label ptI = 0; ptI < nPoints; ++ptI)
@@ -276,7 +310,8 @@ vectorField sphericityObjective::gradient(const UList<point>& points) const
         {
             gradSum[ptI] += dSphericity_dPoint_
             (
-                pc[ci], ptI, points, faceCentres
+                pc[ci], ptI, points, faceCentres,
+                cellVols[pc[ci]], cellSurfs[pc[ci]]
             );
         }
         pointCellCount[ptI] = pc.size();

@@ -140,6 +140,29 @@ public:
         const label pointI,
         const pointField& faceCentres
     );
+
+    // Batch-compute cell volumes for all cells (avoids redundant recomputation)
+    // Returns scalarField of size nCells
+    static scalarField computeAllCellVolumes
+    (
+        const UList<point>& points,
+        const cellList& cells,
+        const faceList& faces,
+        const labelList& faceOwner,
+        const label nCells,
+        const pointField& faceCentres
+    );
+
+    // Batch-compute cell surface areas for all cells
+    // Returns scalarField of size nCells
+    static scalarField computeAllCellSurfaces
+    (
+        const UList<point>& points,
+        const cellList& cells,
+        const faceList& faces,
+        const label nCells,
+        const pointField& faceCentres
+    );
 };
 
 }

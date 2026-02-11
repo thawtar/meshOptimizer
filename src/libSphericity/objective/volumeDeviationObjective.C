@@ -168,10 +168,14 @@ scalarField volumeDeviationObjective::allVolumeDeviations
     const cellList& cells = mesh_.cells();
     const labelList& faceOwner = mesh_.faceOwner();
 
-    // Pre-compute all face centres once
+    // Pre-compute all face centres and cell volumes once
     const pointField faceCentres = faceGeometry::computeAllFaceCentres
     (
         points, faces, mesh_.nFaces()
+    );
+    const scalarField cellVols = cellGeometry::computeAllCellVolumes
+    (
+        points, cells, faces, faceOwner, mesh_.nCells(), faceCentres
     );
 
     scalarField sumVi(nPoints, 0);
@@ -183,11 +187,7 @@ scalarField volumeDeviationObjective::allVolumeDeviations
         const labelList& pc = pointCells[ptI];
         for (const label cellI : pc)
         {
-            const scalar V = cellGeometry::cellVolume
-            (
-                points, cells[cellI], faces, faceOwner, cellI,
-                faceCentres
-            );
+            const scalar V = cellVols[cellI];
             sumVi[ptI] += V;
             sumVi2[ptI] += V * V;
         }
@@ -231,10 +231,14 @@ vectorField volumeDeviationObjective::allDVolumeDeviation_dPoint
     const cellList& cells = mesh_.cells();
     const labelList& faceOwner = mesh_.faceOwner();
 
-    // Pre-compute all face centres once
+    // Pre-compute all face centres and cell volumes once
     const pointField faceCentres = faceGeometry::computeAllFaceCentres
     (
         points, faces, mesh_.nFaces()
+    );
+    const scalarField cellVols = cellGeometry::computeAllCellVolumes
+    (
+        points, cells, faces, faceOwner, mesh_.nCells(), faceCentres
     );
 
     scalarField sumVi(nPoints, 0);
@@ -248,11 +252,7 @@ vectorField volumeDeviationObjective::allDVolumeDeviation_dPoint
         const labelList& pc = pointCells[ptI];
         for (const label cellI : pc)
         {
-            const scalar V = cellGeometry::cellVolume
-            (
-                points, cells[cellI], faces, faceOwner, cellI,
-                faceCentres
-            );
+            const scalar V = cellVols[cellI];
             const vector dV = cellGeometry::dCellVolume_dPoint
             (
                 points, cells[cellI], faces, faceOwner, cellI, ptI,

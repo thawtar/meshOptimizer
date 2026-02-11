@@ -32,6 +32,9 @@ class sphericityObjective
 {
     const polyMesh& mesh_;
 
+    // Pre-computed constants for sphericity formula
+    static const scalar coeff_;  // 6^(1/3) * pi^(1/6)
+
     // Private cached helpers (used by bulk methods)
     scalar cellSphericity_
     (
@@ -46,6 +49,17 @@ class sphericityObjective
         const label pointI,
         const UList<point>& points,
         const pointField& faceCentres
+    ) const;
+
+    // Derivative using pre-computed V, S (avoids redundant V/S recomputation)
+    vector dSphericity_dPoint_
+    (
+        const label cellI,
+        const label pointI,
+        const UList<point>& points,
+        const pointField& faceCentres,
+        scalar V,
+        scalar S
     ) const;
 
 public:
