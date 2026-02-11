@@ -14,6 +14,7 @@ License
 
 #include "volumeDeviationObjective.H"
 #include "cellGeometry.H"
+#include "faceGeometry.H"
 #include "syncTools.H"
 #include "PstreamReduceOps.H"
 
@@ -167,6 +168,12 @@ scalarField volumeDeviationObjective::allVolumeDeviations
     const cellList& cells = mesh_.cells();
     const labelList& faceOwner = mesh_.faceOwner();
 
+    // Pre-compute all face centres once
+    const pointField faceCentres = faceGeometry::computeAllFaceCentres
+    (
+        points, faces, mesh_.nFaces()
+    );
+
     scalarField sumVi(nPoints, 0);
     scalarField sumVi2(nPoints, 0);
     labelList countM(nPoints, 0);
@@ -178,7 +185,8 @@ scalarField volumeDeviationObjective::allVolumeDeviations
         {
             const scalar V = cellGeometry::cellVolume
             (
-                points, cells[cellI], faces, faceOwner, cellI
+                points, cells[cellI], faces, faceOwner, cellI,
+                faceCentres
             );
             sumVi[ptI] += V;
             sumVi2[ptI] += V * V;
@@ -223,6 +231,12 @@ vectorField volumeDeviationObjective::allDVolumeDeviation_dPoint
     const cellList& cells = mesh_.cells();
     const labelList& faceOwner = mesh_.faceOwner();
 
+    // Pre-compute all face centres once
+    const pointField faceCentres = faceGeometry::computeAllFaceCentres
+    (
+        points, faces, mesh_.nFaces()
+    );
+
     scalarField sumVi(nPoints, 0);
     scalarField sumVi2(nPoints, 0);
     vectorField sumDVi(nPoints, vector(Zero));
@@ -236,11 +250,13 @@ vectorField volumeDeviationObjective::allDVolumeDeviation_dPoint
         {
             const scalar V = cellGeometry::cellVolume
             (
-                points, cells[cellI], faces, faceOwner, cellI
+                points, cells[cellI], faces, faceOwner, cellI,
+                faceCentres
             );
             const vector dV = cellGeometry::dCellVolume_dPoint
             (
-                points, cells[cellI], faces, faceOwner, cellI, ptI
+                points, cells[cellI], faces, faceOwner, cellI, ptI,
+                faceCentres
             );
 
             sumVi[ptI] += V;

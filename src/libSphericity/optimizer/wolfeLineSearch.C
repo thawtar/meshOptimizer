@@ -14,6 +14,7 @@ License
 
 #include "wolfeLineSearch.H"
 #include "cellGeometry.H"
+#include "faceGeometry.H"
 #include "syncTools.H"
 #include "PstreamReduceOps.H"
 
@@ -95,12 +96,19 @@ bool wolfeLineSearch::allVolumesPositive(const pointField& points) const
     const faceList& faces = mesh_.faces();
     const labelList& faceOwner = mesh_.faceOwner();
 
+    // Pre-compute all face centres once
+    const pointField faceCentres = faceGeometry::computeAllFaceCentres
+    (
+        points, faces, mesh_.nFaces()
+    );
+
     bool localResult = true;
     for (label cellI = 0; cellI < mesh_.nCells(); ++cellI)
     {
         const scalar V = cellGeometry::cellVolume
         (
-            points, cells[cellI], faces, faceOwner, cellI
+            points, cells[cellI], faces, faceOwner, cellI,
+            faceCentres
         );
         if (V <= 0)
         {

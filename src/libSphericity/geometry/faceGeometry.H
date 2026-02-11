@@ -113,6 +113,15 @@ public:
         const face& f,
         const point& Cf
     );
+
+    // Batch-compute face centres for all faces (avoids redundant recomputation)
+    // Returns pointField of size nFaces
+    static pointField computeAllFaceCentres
+    (
+        const UList<point>& points,
+        const faceList& faces,
+        const label nFaces
+    );
 };
 
 }

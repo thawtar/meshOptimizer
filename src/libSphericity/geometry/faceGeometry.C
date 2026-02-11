@@ -423,5 +423,23 @@ vector faceGeometry::dPyramidVolume_dPoint
     return result / 6.0;
 }
 
+
+pointField faceGeometry::computeAllFaceCentres
+(
+    const UList<point>& points,
+    const faceList& faces,
+    const label nFaces
+)
+{
+    pointField centres(nFaces);
+
+    for (label fI = 0; fI < nFaces; ++fI)
+    {
+        centres[fI] = faceCentre(points, faces[fI]);
+    }
+
+    return centres;
+}
+
 }
 // ************************************************************************* //

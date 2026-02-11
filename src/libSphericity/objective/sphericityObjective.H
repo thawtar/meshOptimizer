@@ -32,6 +32,22 @@ class sphericityObjective
 {
     const polyMesh& mesh_;
 
+    // Private cached helpers (used by bulk methods)
+    scalar cellSphericity_
+    (
+        const label cellI,
+        const UList<point>& points,
+        const pointField& faceCentres
+    ) const;
+
+    vector dSphericity_dPoint_
+    (
+        const label cellI,
+        const label pointI,
+        const UList<point>& points,
+        const pointField& faceCentres
+    ) const;
+
 public:
 
     explicit sphericityObjective(const polyMesh& mesh);
@@ -65,6 +81,14 @@ public:
         const label cellI,
         const label pointI,
         const UList<point>& points
+    ) const;
+
+    // Sphericity using pre-computed face centres (for batch callers)
+    scalar cellSphericity
+    (
+        const label cellI,
+        const UList<point>& points,
+        const pointField& faceCentres
     ) const;
 
     // Full gradient: per-point gradient averaged over surrounding cells (Eq. 2)

@@ -13,6 +13,7 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "compositeObjective.H"
+#include "faceGeometry.H"
 #include "syncTools.H"
 #include "PstreamReduceOps.H"
 
@@ -84,6 +85,12 @@ vectorField compositeObjective::gradient(const UList<point>& points) const
     // For layer points, apply composite formula (Eq. 17):
     //   dF_obj/dP = dSph/dP * (1 - V_dev) - avgSph * dV_dev/dP
 
+    // Pre-compute all face centres once for layer point sphericity lookups
+    const pointField faceCentres = faceGeometry::computeAllFaceCentres
+    (
+        points, mesh_.faces(), mesh_.nFaces()
+    );
+
     // Compute per-point average sphericity: accumulate, sync, divide
     const label nPoints = mesh_.nPoints();
     const labelListList& pointCells = mesh_.pointCells();
@@ -98,7 +105,10 @@ vectorField compositeObjective::gradient(const UList<point>& points) const
         const labelList& pc = pointCells[ptI];
         for (label ci = 0; ci < pc.size(); ++ci)
         {
-            sphSum[ptI] += sphObj_.cellSphericity(pc[ci], points);
+            sphSum[ptI] += sphObj_.cellSphericity
+            (
+                pc[ci], points, faceCentres
+            );
         }
         sphCount[ptI] = pc.size();
     }

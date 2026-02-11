@@ -39,6 +39,24 @@ point cellGeometry::cellCentre
 }
 
 
+point cellGeometry::cellCentre
+(
+    const cell& c,
+    const pointField& faceCentres
+)
+{
+    const label nFaces = c.size();
+    point centre(Zero);
+
+    for (label fi = 0; fi < nFaces; ++fi)
+    {
+        centre += faceCentres[c[fi]];
+    }
+
+    return centre / max(scalar(nFaces), SMALL);
+}
+
+
 tensor cellGeometry::dCellCentre_dPoint
 (
     const UList<point>& points,
@@ -82,6 +100,27 @@ scalar cellGeometry::cellSurface
 }
 
 
+scalar cellGeometry::cellSurface
+(
+    const UList<point>& points,
+    const cell& c,
+    const faceList& faces,
+    const pointField& faceCentres
+)
+{
+    const label nFaces = c.size();
+    scalar surface(0);
+
+    for (label fi = 0; fi < nFaces; ++fi)
+    {
+        const face& f = faces[c[fi]];
+        surface += faceGeometry::faceArea(points, f, faceCentres[c[fi]]);
+    }
+
+    return surface;
+}
+
+
 vector cellGeometry::dCellSurface_dPoint
 (
     const UList<point>& points,
@@ -102,6 +141,34 @@ vector cellGeometry::dCellSurface_dPoint
             faceGeometry::dFaceCentre_dPoint(points, f, pointI);
 
         result += faceGeometry::dFaceArea_dPoint(points, f, Cf, dCf_dP, pointI);
+    }
+
+    return result;
+}
+
+
+vector cellGeometry::dCellSurface_dPoint
+(
+    const UList<point>& points,
+    const cell& c,
+    const faceList& faces,
+    const label pointI,
+    const pointField& faceCentres
+)
+{
+    const label nFaces = c.size();
+    vector result(Zero);
+
+    for (label fi = 0; fi < nFaces; ++fi)
+    {
+        const face& f = faces[c[fi]];
+        const tensor dCf_dP =
+            faceGeometry::dFaceCentre_dPoint(points, f, pointI);
+
+        result += faceGeometry::dFaceArea_dPoint
+        (
+            points, f, faceCentres[c[fi]], dCf_dP, pointI
+        );
     }
 
     return result;
@@ -141,6 +208,36 @@ scalar cellGeometry::cellVolume
 }
 
 
+scalar cellGeometry::cellVolume
+(
+    const UList<point>& points,
+    const cell& c,
+    const faceList& faces,
+    const labelList& faceOwner,
+    const label cellI,
+    const pointField& faceCentres
+)
+{
+    const label nFaces = c.size();
+    const point Cc = cellCentre(c, faceCentres);
+
+    scalar vol(0);
+
+    for (label fi = 0; fi < nFaces; ++fi)
+    {
+        const label fI = c[fi];
+        const face& f = faces[fI];
+        const scalar sign = (faceOwner[fI] == cellI) ? 1.0 : -1.0;
+        vol += sign * faceGeometry::pyramidVolume
+        (
+            points, f, faceCentres[fI], Cc
+        );
+    }
+
+    return vol;
+}
+
+
 vector cellGeometry::dCellVolume_dPoint
 (
     const UList<point>& points,
@@ -174,6 +271,43 @@ vector cellGeometry::dCellVolume_dPoint
         result += sign * faceGeometry::dPyramidVolume_dPoint
         (
             points, f, Cf, Cc, dCf_dP, dCc_dP, pointI
+        );
+    }
+
+    return result;
+}
+
+
+vector cellGeometry::dCellVolume_dPoint
+(
+    const UList<point>& points,
+    const cell& c,
+    const faceList& faces,
+    const labelList& faceOwner,
+    const label cellI,
+    const label pointI,
+    const pointField& faceCentres
+)
+{
+    const label nFaces = c.size();
+
+    const point Cc = cellCentre(c, faceCentres);
+    const tensor dCc_dP = dCellCentre_dPoint(points, c, faces, pointI);
+
+    vector result(Zero);
+
+    for (label fi = 0; fi < nFaces; ++fi)
+    {
+        const label fI = c[fi];
+        const face& f = faces[fI];
+        const tensor dCf_dP =
+            faceGeometry::dFaceCentre_dPoint(points, f, pointI);
+
+        const scalar sign = (faceOwner[fI] == cellI) ? 1.0 : -1.0;
+
+        result += sign * faceGeometry::dPyramidVolume_dPoint
+        (
+            points, f, faceCentres[fI], Cc, dCf_dP, dCc_dP, pointI
         );
     }
 
